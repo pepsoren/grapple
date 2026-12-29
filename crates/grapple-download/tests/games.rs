@@ -489,7 +489,9 @@ async fn trouble_with_the_update_never_keeps_a_game_from_starting() {
     let (dl, _) = w.service(|c| c.games.iter_mut().for_each(|g| g.list_url = "http://127.0.0.1:9/ours.json"));
     let t = Instant::now();
     assert_eq!(dl.before_start(ID).await, BeforeStart::Start);
-    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    // Windows tries a closed port again for about two seconds; the limit on the check is three.
+    let soon = Duration::from_secs(if cfg!(windows) { 4 } else { 1 });
+    assert!(t.elapsed() < soon, "{:?}", t.elapsed());
     assert!(dl.check_update(ID).await.is_err());
 
     // Back again: the same press updates it.
