@@ -19,10 +19,12 @@ import { openStore } from './lib/store-nav'
 import { uiStore } from './lib/ui'
 import { startTether } from './tether'
 import { startInvites } from './lib/invites'
+import { startWindowDrag } from './lib/drag'
 import { initTheme, injectThemeOverride } from './lib/theme'
 import App from './App'
 
 initTheme()
+startWindowDrag()
 
 // Page errors go to the process log (Tauri's webview has no console you can see).
 if (inTauri) {

@@ -32,7 +32,9 @@ export function WindowButtons() {
   if (!on) return null
   const act = (f: (w: Awaited<ReturnType<typeof win>>) => Promise<void>) => () => { if (inTauri) void win().then(f) }
   // Not in the Tab order, as on any window: Alt+F4, Win+Up and Win+Down do the same from the keyboard.
-  return (
+  return <>
+    {/* The bar moves the window, but a dialog covers the bar: its top edge still moves it. */}
+    <div className="winedge" data-tauri-drag-region />
     <div className="winbtns">
       <button tabIndex={-1} aria-label="Minimize" title="Minimize" onClick={act((w) => w.minimize())}>
         <svg viewBox="0 0 10 10"><path d="M0 5h10" /></svg>
@@ -44,5 +46,5 @@ export function WindowButtons() {
         <svg viewBox="0 0 10 10"><path d="M.5.5l9 9M9.5.5l-9 9" /></svg>
       </button>
     </div>
-  )
+  </>
 }
