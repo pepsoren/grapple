@@ -281,13 +281,24 @@ pub fn expand_home(s: &str, home: &Path) -> PathBuf {
     }
 }
 
-/// A folder grapple may delete as a whole (a game folder): absolute, at least two levels deep, not the home
-/// folder or one of its parents, and not a link.
+/// A folder grapple may delete as a whole (a game folder): absolute, deep enough, not the home folder or one of its
+/// parents, and not a link.
 pub fn deletable_game_dir(p: &Path, home: &Path) -> bool {
-    p.is_absolute()
-        && p.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2
-        && !home.starts_with(p)
-        && std::fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false)
+    use std::path::Prefix;
+    let letter = matches!(p.components().next(), Some(Component::Prefix(x)) if matches!(x.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
+    let names: Vec<_> = p.components().filter_map(|c| if let Component::Normal(n) = c { Some(n.to_string_lossy()) } else { None }).collect();
+    p.is_absolute() && deep_enough(letter, &names) && !home.starts_with(p) && std::fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+/// Two levels deep (`/data/Game`). Below a drive letter one is enough (`D:\Game`), except for Windows' own folders.
+fn deep_enough(letter: bool, names: &[impl AsRef<str>]) -> bool {
+    const WINDOWS: [&str; 9] =
+        ["windows", "users", "program files", "program files (x86)", "programdata", "recovery", "boot", "system volume information", "$recycle.bin"];
+    match names {
+        [] => false,
+        [one] => letter && !WINDOWS.contains(&one.as_ref().to_lowercase().as_str()),
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -345,5 +356,24 @@ mod tests {
         assert!(deletable_game_dir(&d.path().join("real"), Path::new("/home/nobody")));
         assert!(!deletable_game_dir(&d.path().join("link"), Path::new("/home/nobody")));
         assert!(!deletable_game_dir(Path::new("/home"), Path::new("/home/j")));
+    }
+
+    #[test]
+    fn how_deep_a_deletable_folder_is() {
+        let none: [&str; 0] = [];
+        // D:\Game and D:\Games\Game, but never D:\ or Windows' own folders.
+        assert!(deep_enough(true, &["Game"]) && deep_enough(true, &["Games", "Game"]));
+        assert!(!deep_enough(true, &none));
+        assert!(!deep_enough(true, &["Windows"]) && !deep_enough(true, &["Program Files"]) && !deep_enough(true, &["USERS"]));
+        // /data/Game, but never / or /data.
+        assert!(deep_enough(false, &["data", "Game"]));
+        assert!(!deep_enough(false, &["data"]) && !deep_enough(false, &none));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_is_never_deletable() {
+        assert!(!deletable_game_dir(Path::new("C:\\"), Path::new("D:\\Users\\j")));
+        assert!(!deletable_game_dir(Path::new("C:\\Windows"), Path::new("D:\\Users\\j")));
     }
 }

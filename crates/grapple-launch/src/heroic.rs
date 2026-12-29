@@ -216,6 +216,45 @@ pub fn shlex_split(s: &str) -> Vec<String> {
     out
 }
 
+/// Word splitting for a Windows program's arguments, by Windows' rules: a backslash is part of a path and only escapes
+/// a `"`. A word may also stand in single quotes, as in [`shlex_split`].
+pub fn split_windows_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur: Option<String> = None;
+    let mut quote: Option<char> = None;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let mut n = 1;
+                while chars.next_if_eq(&'\\').is_some() {
+                    n += 1;
+                }
+                let escapes = chars.peek() == Some(&'"') && quote != Some('\'');
+                let word = cur.get_or_insert_default();
+                word.push_str(&"\\".repeat(if escapes { n / 2 } else { n }));
+                if escapes && n % 2 == 1 {
+                    word.extend(chars.next());
+                }
+            }
+            c if quote == Some(c) => quote = None,
+            '"' if quote.is_none() => {
+                quote = Some(c);
+                cur.get_or_insert_default();
+            }
+            // Only around a whole word: `C:\Sam's Games` has an apostrophe.
+            '\'' if quote.is_none() && cur.is_none() => {
+                quote = Some(c);
+                cur = Some(String::new());
+            }
+            c if quote.is_none() && c.is_whitespace() => out.extend(cur.take()),
+            c => cur.get_or_insert_default().push(c),
+        }
+    }
+    out.extend(cur);
+    out
+}
+
 /// Heroic `removeQuoteIfNecessary`
 fn unquote(v: &str) -> String {
     let t = v.trim();
@@ -450,6 +489,16 @@ mod tests {
         assert_eq!(shlex_split(r#"-a "b c" 'd e' f\ g"#), ["-a", "b c", "d e", "f g"]);
         assert!(shlex_split("   ").is_empty());
         assert_eq!(shlex_split(r#""""#), [""]);
+    }
+
+    #[test]
+    fn windows_arguments_keep_their_backslashes() {
+        assert_eq!(split_windows_args(r"-config C:\Games\x.ini -w"), ["-config", r"C:\Games\x.ini", "-w"]);
+        assert_eq!(split_windows_args(r#""C:\My Games\x.ini" \\pc\share"#), [r"C:\My Games\x.ini", r"\\pc\share"]);
+        assert_eq!(split_windows_args(r#""C:\My Games\\" -name=\"Sam\""#), [r"C:\My Games\", r#"-name="Sam""#]);
+        assert_eq!(split_windows_args(r"'a b' C:\Sam's\x"), ["a b", r"C:\Sam's\x"]);
+        assert_eq!(split_windows_args(r#" "" "#), [""]);
+        assert!(split_windows_args("   ").is_empty());
     }
 
     #[test]

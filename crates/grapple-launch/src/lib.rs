@@ -38,9 +38,8 @@ pub use sink::{MemorySink, SessionSink};
 pub use strategy::{LaunchStrategy, StartCtx, Started};
 
 use grapple_core::{Db, Game, GameId, LaunchEvent, SessionSource, Store};
-use proc::{Matcher, Scanner, significant, steam_pid, store_of, terminate};
+use proc::{Matcher, Scanner, significant, store_of, terminate};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -55,6 +54,9 @@ const GRACE_POLLS: u32 = 2;
 const TRACK_POLL: Duration = Duration::from_secs(2);
 /// While a launch waits for the game's process to appear.
 const LAUNCH_POLL: Duration = Duration::from_millis(400);
+/// When this many seconds (by the clock) went by since a game was last seen alive, although it is polled every two,
+/// the computer was asleep (or its clock was changed): that time is not play time.
+const LONG_GAP_SECS: i64 = 60;
 /// How often the "still running" time is saved (for crash recovery).
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(30);
 /// A launch through umu that has said nothing about its runtime for this long is past its setup (an umu
@@ -72,6 +74,7 @@ const RUNTIME_INSTALL_WAIT: Duration = Duration::from_secs(10 * 60);
 struct Tracked {
     session_id: i64,
     started_at: i64,
+    source: SessionSource,
     matcher: Matcher,
     members: HashSet<u32>,
     missing: u32,
@@ -111,7 +114,9 @@ struct Inner {
     settings: RwLock<Arc<LaunchSettings>>,
     state: Mutex<State>,
     overrides: Mutex<HashMap<Store, Arc<dyn LaunchStrategy>>>,
-    steam_started_by_us: Arc<AtomicBool>,
+    our_steam: steam::OurSteam,
+    /// Is Steam downloading, or about to? (See [`Launcher::set_steam_downloads`].)
+    steam_downloads: RwLock<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
     updater: Mutex<Option<UpdaterRun>>,
     /// When each runtime's background update was last tried (failures are retried hourly, not every poll).
     update_tries: Mutex<HashMap<&'static str, Instant>>,
@@ -151,7 +156,8 @@ impl Launcher {
                     last_heartbeat: Instant::now(),
                 }),
                 overrides: Mutex::new(HashMap::new()),
-                steam_started_by_us: Arc::new(AtomicBool::new(false)),
+                our_steam: steam::OurSteam::default(),
+                steam_downloads: RwLock::new(None),
                 updater: Mutex::new(None),
                 update_tries: Mutex::new(HashMap::new()),
             }),
@@ -171,10 +177,25 @@ impl Launcher {
         self.inner.overrides.lock().unwrap().insert(store, strategy);
     }
 
+    /// How to find out whether Steam has downloads running or waiting: while it does, Steam is not closed after a game.
+    /// `busy` is asked off the async threads.
+    pub fn set_steam_downloads(&self, busy: impl Fn() -> bool + Send + Sync + 'static) {
+        *self.inner.steam_downloads.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(busy));
+    }
+
+    /// The Steam client Grapple started, for whoever restarts it (hand it to [`steam::SteamSettings::start_ready`]).
+    pub fn our_steam(&self) -> &steam::OurSteam {
+        &self.inner.our_steam
+    }
+
     /// Games Grapple knows about. Detection of games started elsewhere only reports these (Steam runs many
     /// non-game apps). Call after every scan.
     pub fn set_known_games(&self, games: &[Game]) {
-        let owners = if cfg!(windows) { winproc::owners(games, &self.settings().manual, &winproc::windows_dir()) } else { Vec::new() };
+        let owners = if cfg!(windows) {
+            winproc::owners(games, &self.settings().manual, &winproc::windows_dir(), &paths::home().to_string_lossy())
+        } else {
+            Vec::new()
+        };
         let mut st = self.state();
         st.known = Some(games.iter().map(|g| g.id.clone()).collect());
         // Windows: processes are tagged by their executable's folder, so new owners mean new tags.
@@ -240,7 +261,7 @@ impl Launcher {
     async fn launch_inner(&self, game: &Game, events: &Sender<LaunchEvent>) -> Result<()> {
         let settings = self.settings();
         let strategy = self.strategy_for(game.store);
-        let ctx = StartCtx { events: events.clone(), proc: settings.proc.clone(), steam_started_by_us: self.inner.steam_started_by_us.clone(), log_dir: settings.log_dir.clone() };
+        let ctx = StartCtx { events: events.clone(), proc: settings.proc.clone(), our_steam: self.inner.our_steam.clone(), log_dir: settings.log_dir.clone() };
         let started = strategy.start(game, &ctx).await?;
 
         // Wait for the game's own processes.
@@ -287,7 +308,8 @@ impl Launcher {
                     tracing::warn!("{}: umu could not download its runtime (exit code {code})", game.name);
                     return Err(LaunchError::RuntimeDownload);
                 }
-                if age < started.min_alive.max(Duration::from_secs(1)) || !alive {
+                // A starter may open the game and leave at once: only when nothing is alive did the launch fail.
+                if !alive {
                     let log = started.log.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
                     return Err(LaunchError::ExitedEarly { code: code.to_string(), log });
                 }
@@ -306,6 +328,9 @@ impl Launcher {
                 break;
             }
             if waiting_since.elapsed() > started.appear_timeout {
+                if game.store == Store::Steam {
+                    return Err(settings.steam.needs_player(&env::child_path()));
+                }
                 return Err(LaunchError::Timeout(format!("{} did not start in time", game.name)));
             }
             tokio::time::sleep(LAUNCH_POLL).await;
@@ -327,6 +352,7 @@ impl Launcher {
                 Tracked {
                     session_id,
                     started_at,
+                    source: SessionSource::Grapple,
                     matcher: started.matcher.clone(),
                     members,
                     missing: 0,
@@ -349,7 +375,8 @@ impl Launcher {
     // ---------------------------------------------------------------- stopping
 
     /// Ask the game to quit: SIGTERM to its processes (the whole tree for wine games). Never signals Steam
-    /// itself and never sends SIGKILL.
+    /// itself and never sends SIGKILL. The game may stay open (it asks whether to save, say): it then goes on being
+    /// one of the [`Launcher::running`] ones.
     pub async fn stop(&self, game: &GameId) -> Result<()> {
         let this = self.clone();
         let game = game.clone();
@@ -365,16 +392,17 @@ impl Launcher {
         let delta = st.scanner.refresh();
         let members: HashSet<u32>;
         let mut never: HashSet<u32> = HashSet::new();
-        if let Some(pid) = steam_pid(st.scanner.fs(), &settings.steam.pid_file) {
+        if let Some(pid) = settings.steam.client_pid(st.scanner.fs()) {
             never.insert(pid);
         }
         match st.tracked.get_mut(game) {
             Some(t) => {
+                t.matcher.prune(&st.scanner, &mut t.members);
                 t.matcher.grow(&st.scanner, &mut t.members, &delta.new);
                 members = t.members.clone();
             }
             None => {
-                members = Matcher::new(game.clone()).find_all(&st.scanner);
+                members = matcher_of(game, &settings).find_all(&st.scanner);
             }
         }
         let sig = significant(&st.scanner, &members);
@@ -403,7 +431,7 @@ impl Launcher {
             }
             let settings = this.settings();
             if settings.keep_steam_ready {
-                match settings.steam.start_ready(&settings.proc, &this.inner.steam_started_by_us).await {
+                match settings.steam.start_ready(&settings.proc, &this.inner.our_steam).await {
                     Ok(true) => tracing::info!("started Steam hidden (keep Steam ready)"),
                     Ok(false) => {}
                     Err(e) => tracing::warn!("could not start Steam: {e}"),
@@ -452,6 +480,7 @@ impl Launcher {
 
     fn recover_blocking(&self) -> Result<Vec<Outcome>> {
         let open = self.inner.sink.open_sessions()?;
+        let settings = self.settings();
         let mut out = Vec::new();
         let mut st = self.state();
         st.scanner.refresh();
@@ -459,7 +488,7 @@ impl Launcher {
             if st.tracked.contains_key(&s.game) {
                 continue;
             }
-            let matcher = Matcher::new(s.game.clone());
+            let matcher = matcher_of(&s.game, &settings);
             let members = matcher.find_all(&st.scanner);
             if !significant(&st.scanner, &members).is_empty() {
                 // Still running: keep the open session and track it.
@@ -468,6 +497,7 @@ impl Launcher {
                     Tracked {
                         session_id: s.id,
                         started_at: s.started_at,
+                        source: s.source,
                         matcher,
                         members,
                         missing: 0,
@@ -547,6 +577,8 @@ impl Launcher {
     fn poll_once(&self) -> (Vec<Outcome>, bool) {
         let mut outcomes = Vec::new();
         let now = paths::now();
+        let settings = self.settings();
+        self.inner.our_steam.settle(&settings.steam, &settings.proc);
         let mut st = self.state();
         st.scanner.refresh();
         let new_pids = st.scanner.take_pending();
@@ -554,6 +586,7 @@ impl Launcher {
 
         // Tracked games: update members, count polls without a live process.
         let mut ended: Vec<GameId> = Vec::new();
+        let mut resumed = false;
         for (id, t) in st.tracked.iter_mut() {
             t.matcher.prune(&st.scanner, &mut t.members);
             t.matcher.grow(&st.scanner, &mut t.members, &new_pids);
@@ -570,6 +603,9 @@ impl Launcher {
                     ended.push(id.clone());
                 }
             } else {
+                if now - t.last_alive > LONG_GAP_SECS {
+                    resumed |= self.resume_session(id, t, now);
+                }
                 t.missing = 0;
                 t.last_alive = now;
             }
@@ -607,7 +643,7 @@ impl Launcher {
                     if st.known.as_ref().is_some_and(|k| !k.contains(&id)) {
                         continue;
                     }
-                    let matcher = Matcher::new(id.clone());
+                    let matcher = matcher_of(&id, &settings);
                     let members = matcher.find_all(&st.scanner);
                     if significant(&st.scanner, &members).is_empty() {
                         continue;
@@ -616,7 +652,7 @@ impl Launcher {
                         Ok(session_id) => {
                             st.tracked.insert(
                                 id.clone(),
-                                Tracked { session_id, started_at: now, matcher, members, missing: 0, last_alive: now, events: None, gamemode: None },
+                                Tracked { session_id, started_at: now, source: SessionSource::Detected, matcher, members, missing: 0, last_alive: now, events: None, gamemode: None },
                             );
                             outcomes.push(Outcome::Running { game: id, started_at: now, to: None });
                         }
@@ -626,9 +662,9 @@ impl Launcher {
             }
         }
 
-        // Remember "still running" for crash recovery (at once when a game was just detected).
+        // Remember "still running" for crash recovery (at once when there is a new session).
         let detected_now = outcomes.iter().any(|o| matches!(o, Outcome::Running { .. }));
-        if (detected_now || st.last_heartbeat.elapsed() >= HEARTBEAT_EVERY) && !st.tracked.is_empty() {
+        if (detected_now || resumed || st.last_heartbeat.elapsed() >= HEARTBEAT_EVERY) && !st.tracked.is_empty() {
             let seen: Vec<(i64, i64)> = st.tracked.values().map(|t| (t.session_id, now)).collect();
             let _ = self.inner.sink.heartbeat(&seen);
             st.last_heartbeat = Instant::now();
@@ -639,6 +675,24 @@ impl Launcher {
             st.monitor_running = false;
         }
         (outcomes, keep)
+    }
+
+    /// The game is still there after a long gap: close its session where it was last seen, and count from now on in a
+    /// new one. `false`: it could not be recorded, so the old one goes on.
+    fn resume_session(&self, game: &GameId, t: &mut Tracked, now: i64) -> bool {
+        let new = match self.inner.sink.start_session(game, now, t.source) {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!("could not record session: {e}");
+                return false;
+            }
+        };
+        if let Err(e) = self.inner.sink.end_session(t.session_id, t.last_alive) {
+            tracing::warn!("could not end session: {e}");
+        }
+        t.session_id = new;
+        t.started_at = now;
+        true
     }
 
     /// Save "these sessions are running now" so a crash can close them at the right time.
@@ -766,29 +820,32 @@ impl Launcher {
         let mut st = self.state();
         st.scanner.refresh();
         let tracked_steam = st.tracked.keys().any(|id| store_of(id) == Store::Steam);
+        let apps: HashSet<&String> = st.scanner.all().filter(|p| p.alive()).filter_map(|p| p.tags.steam_app.as_ref()).collect();
         tracked_steam
-            || st.scanner.all().any(|p| p.tags.steam_app.is_some() && p.alive() && !proc::is_helper(&p.comm) && !proc::is_protected(&p.comm))
+            || apps.into_iter().any(|id| !significant(&st.scanner, &Matcher::new(GameId::new(Store::Steam, id)).find_all(&st.scanner)).is_empty())
     }
 
-    /// After a Steam game ended: `steam -shutdown` if the settings say so and no other Steam game is running.
+    /// After a Steam game ended: `steam -shutdown` if the settings say so, no other Steam game is running and Steam
+    /// has nothing left to download.
     async fn maybe_close_steam(&self, game: &GameId) {
         let settings = self.settings();
-        let by_us = self.inner.steam_started_by_us.load(Ordering::SeqCst);
-        if !settings.should_close_steam(game, by_us) {
+        let may_close = || settings.should_close_steam(game, self.inner.our_steam.is_running(&settings.steam, &settings.proc));
+        if !may_close() {
             return;
         }
         // Give Steam a moment to finish its own bookkeeping (cloud sync, playtime) before asking it to quit.
         tokio::time::sleep(settings.steam.shutdown_delay).await;
         let this = self.clone();
-        let busy = tokio::task::spawn_blocking(move || this.any_steam_game_running()).await.unwrap_or(true);
-        if busy || !settings.steam.is_running(&settings.proc) {
+        let busy = tokio::task::spawn_blocking(move || {
+            let downloads = this.inner.steam_downloads.read().unwrap_or_else(|e| e.into_inner()).clone();
+            this.any_steam_game_running() || downloads.is_some_and(|busy| busy())
+        });
+        // Asked again: the player may have closed Steam and opened it themselves meanwhile.
+        if busy.await.unwrap_or(true) || !settings.steam.is_running(&settings.proc) || !may_close() {
             return;
         }
         match settings.steam.shutdown(&settings.proc) {
-            Ok(()) => {
-                self.inner.steam_started_by_us.store(false, Ordering::SeqCst);
-                tracing::info!("asked Steam to shut down");
-            }
+            Ok(()) => tracing::info!("asked Steam to shut down"),
             Err(e) => tracing::warn!("could not shut Steam down: {e}"),
         }
     }
@@ -798,6 +855,11 @@ impl Launcher {
         let s = self.settings();
         s.steam.is_running(&s.proc)
     }
+}
+
+/// How to recognise a game that Grapple did not just start itself.
+fn matcher_of(game: &GameId, settings: &LaunchSettings) -> Matcher {
+    Matcher::new(game.clone()).browser(settings.manual.get(game).is_some_and(manual::ManualEntry::is_browser))
 }
 
 /// SIGTERM the process group `pid` leads (everything Grapple spawns is a session leader, see [`spawn`]).
@@ -853,3 +915,38 @@ async fn deliver(o: Outcome, watcher: Option<&Sender<LaunchEvent>>) {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_asleep_is_not_play_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = GameId::new(Store::Manual, "x");
+        let proc_dir = dir.path().join("100");
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        std::fs::write(proc_dir.join("stat"), "100 (game) S 1 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0").unwrap();
+        std::fs::write(proc_dir.join("environ"), "GRAPPLE_GAME=manual:x\0").unwrap();
+        let sink = Arc::new(MemorySink::new());
+        let start = paths::now() - 10 * 3600;
+        let first = sink.insert_open(&game, start, SessionSource::Detected, None);
+        let settings = LaunchSettings { proc: proc::ProcFs::at(dir.path()), ..LaunchSettings::default() };
+        let launcher = Launcher::with_sink(sink.clone(), settings);
+        launcher.recover_blocking().unwrap();
+
+        launcher.poll_once();
+        assert_eq!(sink.all().len(), 1, "polls close together keep one session");
+        // The computer went to sleep an hour after the start, and has just woken up.
+        launcher.state().tracked.get_mut(&game).unwrap().last_alive = start + 3600;
+        launcher.poll_once();
+        let all = sink.all();
+        assert_eq!((all.len(), all[0].id, all[0].ended_at), (2, first, Some(start + 3600)));
+        assert_eq!((all[1].ended_at, all[1].source), (None, SessionSource::Detected));
+        assert!(all[1].started_at >= start + 10 * 3600);
+        assert_eq!(launcher.running(), [(game.clone(), all[1].started_at)]);
+        assert_eq!(sink.last_seen(all[1].id).unwrap(), Some(all[1].started_at), "a crash right now loses nothing");
+        launcher.poll_once();
+        assert_eq!(sink.all().len(), 2);
+    }
+}

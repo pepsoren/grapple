@@ -322,16 +322,19 @@ impl EpicAuth {
             .await?;
         let status = resp.status();
         // egs.py:124 only raises on >= 500 (server trouble: treat as "Epic unreachable").
-        if status.is_server_error() {
+        // Too many requests is the same kind of trouble: the sign-in is fine, Epic wants us to wait.
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             return Err(LaunchError::Network(format!("Epic answered {status}")));
         }
         let body: Value = resp.json().await.map_err(|e| LaunchError::EpicProtocol(e.without_url().to_string()))?;
         if let Some(code) = body.get("errorCode").and_then(Value::as_str) {
-            // egs.py:128-134 InvalidCredentialsError
-            return Err(LaunchError::EpicSignedOut(code.to_string()));
+            return Err(refused(code));
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(LaunchError::EpicSignedOut(format!("HTTP {status}")));
         }
         if status.is_client_error() {
-            return Err(LaunchError::EpicSignedOut(format!("HTTP {status}")));
+            return Err(LaunchError::EpicProtocol(format!("HTTP {status}")));
         }
         match body {
             Value::Object(m) if m.contains_key("access_token") && m.contains_key("refresh_token") => Ok(m),
@@ -416,6 +419,19 @@ impl EpicAuth {
             return Err(LaunchError::Network(format!("Epic answered {} for the ownership token", resp.status())));
         }
         Ok(resp.bytes().await?.to_vec())
+    }
+}
+
+/// Epic refused to renew the sign-in: does the player have to sign in again? Only when the token itself is no good
+/// (`...auth_token.invalid_refresh_token`), or Epic wants something confirmed at sign-in.
+fn refused(code: &str) -> LaunchError {
+    let c = code.to_ascii_lowercase();
+    if c.contains("throttled") {
+        LaunchError::Network(code.to_string())
+    } else if c.contains("token") || c.contains("corrective_action_required") {
+        LaunchError::EpicSignedOut(code.to_string())
+    } else {
+        LaunchError::EpicProtocol(code.to_string())
     }
 }
 

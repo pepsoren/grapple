@@ -3,9 +3,10 @@
 //! One connection behind a mutex (`Db` is cheap to clone). WAL mode; the schema version lives in
 //! `PRAGMA user_version` and `MIGRATIONS` brings older files up to date on open.
 
-use crate::model::{Game, GameId, PlayStats, Session, SessionSource};
+use crate::model::{Game, GameId, PlayStats, Session, SessionSource, Store};
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, TimeZone};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,6 +21,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("database schema version {found} is newer than this build understands ({supported})")]
     SchemaTooNew { found: u32, supported: u32 },
+    #[error("the database is damaged: {0}")]
+    Damaged(String),
+    #[error("the database can only be read, not written")]
+    ReadOnly,
     #[error("no session with id {0}")]
     NoSuchSession(i64),
     #[error("could not work out the data directory (no home directory?)")]
@@ -27,6 +32,33 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Why a database did not open, as far as it decides what to do about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenProblem {
+    /// The file itself is broken: [`Db::set_aside_and_open`] gets grapple going again.
+    Damaged,
+    /// A newer grapple wrote it. Nothing is wrong with the file: leave it alone.
+    NewerVersion,
+    /// The file or its folder can't be read or written (rights, a full or read-only disk, another program).
+    Unreachable,
+}
+
+impl Error {
+    /// What an error from [`Db::open`] means.
+    pub fn open_problem(&self) -> OpenProblem {
+        match self {
+            Error::Damaged(_) => OpenProblem::Damaged,
+            Error::SchemaTooNew { .. } => OpenProblem::NewerVersion,
+            Error::Sqlite(e) => match e.sqlite_error_code() {
+                // `Unknown` is SQLite's plain "SQL error": the tables are not what the version number promises.
+                Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase | ErrorCode::Unknown) => OpenProblem::Damaged,
+                _ => OpenProblem::Unreachable,
+            },
+            _ => OpenProblem::Unreachable,
+        }
+    }
+}
 
 /// Each entry upgrades the schema by one version (index + 1). Append only, never edit.
 const MIGRATIONS: &[&str] = &[
@@ -75,7 +107,7 @@ pub fn default_db_path() -> Result<PathBuf> {
     Ok(crate::dirs::grapple_data().join("grapple.db"))
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
 }
@@ -93,6 +125,15 @@ impl Db {
         Self::open(&default_db_path()?)
     }
 
+    /// For a damaged database ([`OpenProblem::Damaged`]): move the file aside under a dated name and start a new one,
+    /// with every row that can still be read. Returns the new database and where the old file is now.
+    pub fn set_aside_and_open(path: &Path) -> Result<(Db, PathBuf)> {
+        let aside = set_aside(path)?;
+        let db = Self::open(path)?;
+        rescue(&aside, &db.lock());
+        Ok((db, aside))
+    }
+
     /// An in-memory database (tests, previews).
     pub fn open_in_memory() -> Result<Db> {
         Self::from_connection(Connection::open_in_memory()?)
@@ -100,9 +141,18 @@ impl Db {
 
     fn from_connection(mut conn: Connection) -> Result<Db> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        // SQLite opens a file it may not write without a word; every later save would fail.
+        if conn.is_readonly(rusqlite::MAIN_DB)? {
+            return Err(Error::ReadOnly);
+        }
         // journal_mode returns a row, so it has to be read rather than executed.
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
+        // Opening only looks at the first page; damage further in would show up later as an empty library.
+        let check: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(Error::Damaged(check));
+        }
         migrate(&mut conn)?;
         Ok(Db { conn: Arc::new(Mutex::new(conn)) })
     }
@@ -116,6 +166,12 @@ impl Db {
     /// Store a scan result. Games missing from `games` are removed from the cache, except manual games
     /// (user data) and grapple's own games (no scan finds them): only [`Db::remove_game`] removes those. Favourites and sessions are never touched.
     pub fn replace_games(&self, games: &[Game]) -> Result<()> {
+        self.replace_games_except(games, &[])
+    }
+
+    /// [`Db::replace_games`] after a scan that could not read some stores: the rows of `unread` stores stay exactly
+    /// as they are (games of theirs that are not listed yet are still added).
+    pub fn replace_games_except(&self, games: &[Game], unread: &[Store]) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         {
@@ -123,12 +179,17 @@ impl Db {
             let mut seen = tx.prepare_cached("INSERT OR REPLACE INTO scan_seen(id) VALUES (?1)")?;
             let mut up = tx.prepare_cached(
                 "INSERT INTO games(id, store, sort_name, json) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(id) DO UPDATE SET store = ?2, sort_name = ?3, json = ?4",
+                 ON CONFLICT(id) DO UPDATE SET store = ?2, sort_name = ?3, json = ?4 WHERE ?5",
             )?;
             for g in games {
                 let store = serde_json::to_value(g.store)?;
-                up.execute(params![g.id.0, store.as_str().unwrap_or(""), g.sort_name, serde_json::to_string(g)?])?;
+                let read = !unread.contains(&g.store);
+                up.execute(params![g.id.0, store.as_str().unwrap_or(""), g.sort_name, serde_json::to_string(g)?, read])?;
                 seen.execute(params![g.id.0])?;
+            }
+            let mut keep = tx.prepare_cached("INSERT OR IGNORE INTO scan_seen(id) SELECT id FROM games WHERE store = ?1")?;
+            for store in unread {
+                keep.execute(params![serde_json::to_value(store)?.as_str().unwrap_or("")])?;
             }
         }
         tx.execute("DELETE FROM games WHERE store NOT IN ('manual', 'grapple') AND id NOT IN (SELECT id FROM scan_seen)", [])?;
@@ -154,14 +215,18 @@ impl Db {
         Ok(())
     }
 
-    /// All cached games, ordered by `sort_name`.
+    /// All cached games, ordered by `sort_name`. A row that cannot be read (a newer version wrote it) is left out.
     pub fn games(&self) -> Result<Vec<Game>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare_cached("SELECT json FROM games ORDER BY sort_name, id")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut stmt = conn.prepare_cached("SELECT id, json FROM games ORDER BY sort_name, id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
-        for json in rows {
-            out.push(serde_json::from_str(&json?)?);
+        for row in rows {
+            let (id, json) = row?;
+            match serde_json::from_str(&json) {
+                Ok(g) => out.push(g),
+                Err(e) => tracing::warn!("skipping {id}, its entry in the library cannot be read: {e}"),
+            }
         }
         Ok(out)
     }
@@ -207,7 +272,8 @@ impl Db {
     /// Totals for one game.
     ///
     /// * `total_min` is `max(store_playtime_min, our session minutes)`, never their sum: Steam already counts
-    ///   sessions that Grapple started.
+    ///   sessions that Grapple started. Heroic does not, so for Epic games those are added to its total; sessions
+    ///   that were only detected are not, because Heroic may have counted them.
     /// * Open sessions count up to `now`.
     /// * `this_week_min` is the last seven local days including today (the last seven bars of the chart).
     /// * `last_14_days` is oldest first; a session that crosses local midnight is split between the days.
@@ -217,14 +283,19 @@ impl Db {
 
     /// [`Db::stats`] with an explicit time zone (the tests use fixed offsets).
     pub fn stats_in<Tz: TimeZone>(&self, game: &GameId, store_playtime_min: u64, now: i64, tz: &Tz) -> Result<PlayStats> {
+        let mut started_secs: u64 = 0;
         let spans: Vec<(i64, i64)> = {
             let conn = self.lock();
-            let mut stmt = conn.prepare_cached("SELECT started_at, ended_at FROM sessions WHERE game = ?1")?;
-            let rows = stmt.query_map(params![game.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?)))?;
+            let mut stmt = conn.prepare_cached("SELECT started_at, ended_at, source FROM sessions WHERE game = ?1")?;
+            let rows = stmt.query_map(params![game.0], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, String>(2)?)))?;
             let mut v = Vec::new();
             for r in rows {
-                let (start, end) = r?;
-                v.push((start, end.unwrap_or(now).max(start)));
+                let (start, end, source) = r?;
+                let end = end.unwrap_or(now).max(start);
+                if source != "detected" {
+                    started_secs += (end - start) as u64;
+                }
+                v.push((start, end));
             }
             v
         };
@@ -253,9 +324,10 @@ impl Db {
             *slot = u32::try_from(secs / 60).unwrap_or(u32::MAX);
         }
         let this_week_min = day_secs[7..].iter().sum::<u64>() / 60;
+        let store_total = if game.0.starts_with("epic:") { store_playtime_min + started_secs / 60 } else { store_playtime_min };
 
         Ok(PlayStats {
-            total_min: store_playtime_min.max(our_secs / 60),
+            total_min: store_total.max(our_secs / 60),
             sessions: spans.len() as u64,
             longest_min: longest_secs / 60,
             this_week_min,
@@ -323,6 +395,69 @@ impl Db {
         )?;
         Ok(())
     }
+}
+
+/// Move a database and its `-wal`/`-shm` files to a dated name next to it.
+fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let with = |p: &Path, end: &str| {
+        let mut s = p.as_os_str().to_owned();
+        s.push(end);
+        PathBuf::from(s)
+    };
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let base = format!("{stem}-damaged-{}", Local::now().format("%Y-%m-%d-%H%M%S"));
+    let aside = (1..)
+        .map(|n| path.with_file_name(if n == 1 { format!("{base}.db") } else { format!("{base}-{n}.db") }))
+        .find(|p| !p.exists())
+        .expect("a free name");
+    // The side files first: one left behind would be replayed into the new database.
+    for end in ["-wal", "-shm"] {
+        match std::fs::rename(with(path, end), with(&aside, end)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    std::fs::rename(path, &aside)?;
+    Ok(aside)
+}
+
+/// Copy every row that can still be read from the damaged file `from`. What can't be is left behind in that file.
+fn rescue(from: &Path, to: &Connection) {
+    let Ok(old) = Connection::open_with_flags(from, OpenFlags::SQLITE_OPEN_READ_ONLY) else { return };
+    for (table, columns) in [
+        ("settings", "key, value"),
+        ("favourites", "game, added_at"),
+        ("sessions", "id, game, started_at, ended_at, source"),
+        ("games", "id, store, sort_name, json"),
+    ] {
+        match copy_rows(&old, to, table, columns) {
+            Ok(()) => tracing::info!("kept {table} from the damaged database"),
+            Err(e) => tracing::warn!("{table} from the damaged database: {e}"),
+        }
+    }
+}
+
+/// Copy a table row by row, up to the first row that cannot be read.
+fn copy_rows(old: &Connection, to: &Connection, table: &str, columns: &str) -> rusqlite::Result<()> {
+    let n = columns.split(',').count();
+    let mut read = old.prepare(&format!("SELECT {columns} FROM {table}"))?;
+    let mut write = to.prepare(&format!("INSERT OR IGNORE INTO {table}({columns}) VALUES ({})", vec!["?"; n].join(", ")))?;
+    let tx = to.unchecked_transaction()?;
+    let mut rows = read.query([])?;
+    let ended = loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                let values = (0..n).map(|i| row.get::<_, Value>(i)).collect::<rusqlite::Result<Vec<_>>>();
+                if let Ok(values) = values {
+                    write.execute(rusqlite::params_from_iter(values))?;
+                }
+            }
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    tx.commit()?;
+    ended
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
@@ -451,6 +586,82 @@ mod tests {
     }
 
     #[test]
+    fn says_why_a_database_does_not_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let why = |p: &Path| Db::open(p).err().expect("must not open").open_problem();
+        let junk = dir.path().join("junk.db");
+        std::fs::write(&junk, "this is not a database, it is a text ".repeat(100)).unwrap();
+        assert_eq!(why(&junk), OpenProblem::Damaged);
+        let newer = dir.path().join("newer.db");
+        Db::open(&newer).unwrap();
+        Connection::open(&newer).unwrap().execute_batch("PRAGMA user_version = 999").unwrap();
+        assert_eq!(why(&newer), OpenProblem::NewerVersion);
+        // A folder where the file should be, and a file where the folder should be.
+        assert_eq!(why(dir.path()), OpenProblem::Unreachable);
+        assert_eq!(why(&junk.join("grapple.db")), OpenProblem::Unreachable);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_database_that_cannot_be_written_does_not_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.db");
+        Db::open(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            return; // root writes anyway
+        }
+        assert_eq!(Db::open(&path).err().unwrap().open_problem(), OpenProblem::Unreachable);
+    }
+
+    #[test]
+    fn a_damaged_database_is_set_aside_and_what_can_be_read_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grapple.db");
+        let fav = id("steam:1");
+        {
+            let db = Db::open(&path).unwrap();
+            db.set_favourite(&fav, true).unwrap();
+            db.set_setting("k", &5u32).unwrap();
+            let s = db.start_session(&fav, 100, SessionSource::Grapple).unwrap();
+            db.end_session(s, 700).unwrap();
+            // Enough games for pages of their own, at the end of the file.
+            let many: Vec<Game> = (0..400).map(|i| game(Store::Steam, &format!("{i}"), &format!("Game {i}"))).collect();
+            db.replace_games(&many).unwrap();
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        let half = bytes.len() / 2;
+        bytes[half..].fill(0xAA);
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(Db::open(&path).err().expect("damage further in is noticed").open_problem(), OpenProblem::Damaged);
+        // A leftover of the old database must not reach the new one.
+        std::fs::write(dir.path().join("grapple.db-wal"), "old").unwrap();
+
+        let (db, aside) = Db::set_aside_and_open(&path).unwrap();
+        assert_eq!(std::fs::read(&aside).unwrap(), bytes, "the damaged file is kept as it was");
+        assert!(aside.file_name().unwrap().to_str().unwrap().starts_with("grapple-damaged-2"), "{aside:?}");
+        assert_eq!(db.favourites().unwrap(), vec![fav.clone()]);
+        assert_eq!(db.setting::<u32>("k").unwrap(), Some(5));
+        assert_eq!(db.stats_in(&fav, 0, 1000, &utc()).unwrap().total_min, 10);
+        drop(db);
+        Db::open(&path).expect("the new one is whole");
+    }
+
+    #[test]
+    fn a_file_that_is_no_database_is_set_aside_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grapple.db");
+        std::fs::write(&path, "junk ".repeat(1000)).unwrap();
+        let (db, first) = Db::set_aside_and_open(&path).unwrap();
+        assert!(db.games().unwrap().is_empty());
+        drop(db);
+        std::fs::write(&path, "junk ".repeat(1000)).unwrap();
+        let (_, second) = Db::set_aside_and_open(&path).unwrap();
+        assert!(first != second && first.exists() && second.exists(), "an earlier one is not overwritten");
+    }
+
+    #[test]
     fn migrates_from_empty_v0_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("g.db");
@@ -499,6 +710,29 @@ mod tests {
         assert_eq!(db.games().unwrap(), vec![o.clone()]);
         db.remove_game(&o.id).unwrap();
         assert!(db.games().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rows_of_a_store_that_could_not_be_read_stay() {
+        let db = Db::open_in_memory().unwrap();
+        let (a, b, e) = (game(Store::Steam, "1", "A"), game(Store::Steam, "2", "B"), game(Store::Epic, "x", "E"));
+        db.replace_games(&[a.clone(), b.clone(), e]).unwrap();
+        let mut worse = a.clone();
+        worse.name = "App 1".into();
+        let new = game(Store::Steam, "3", "C");
+        db.replace_games_except(&[worse, new.clone()], &[Store::Steam]).unwrap();
+        assert_eq!(db.games().unwrap(), vec![a, b, new.clone()], "Steam's rows are as before, Epic was read and is empty");
+        db.replace_games(&[new.clone()]).unwrap();
+        assert_eq!(db.games().unwrap(), vec![new], "the next good scan cleans up");
+    }
+
+    #[test]
+    fn one_unreadable_row_does_not_empty_the_library() {
+        let db = Db::open_in_memory().unwrap();
+        let a = game(Store::Steam, "1", "A");
+        db.replace_games(&[a.clone()]).unwrap();
+        db.lock().execute("INSERT INTO games VALUES ('grapple:x', 'grapple', 'x', '{\"from\":\"the future\"}')", []).unwrap();
+        assert_eq!(db.games().unwrap(), vec![a]);
     }
 
     #[test]
@@ -581,6 +815,21 @@ mod tests {
         assert_eq!(db.stats_in(&g, 500, NOON, &utc()).unwrap().total_min, 500);
         assert_eq!(db.stats_in(&g, 20, NOON, &utc()).unwrap().total_min, 60);
         assert_eq!(db.stats_in(&g, 0, NOON, &utc()).unwrap().total_min, 60);
+    }
+
+    #[test]
+    fn epic_total_adds_our_sessions_to_heroics() {
+        let db = Db::open_in_memory().unwrap();
+        let g = id("epic:Sugar");
+        let play = |from: i64, mins: i64, source| {
+            let s = db.start_session(&g, from, source).unwrap();
+            db.end_session(s, from + mins * 60).unwrap();
+        };
+        play(NOON - 5 * H, 60, SessionSource::Grapple);
+        play(NOON - 3 * H, 30, SessionSource::Detected);
+        let total = |heroic| db.stats_in(&g, heroic, NOON, &utc()).unwrap().total_min;
+        assert_eq!(total(3000), 3060, "Heroic never sees what grapple starts, and may have counted the other one");
+        assert_eq!(total(0), 90, "never less than what grapple saw itself");
     }
 
     #[test]

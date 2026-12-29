@@ -6,7 +6,7 @@ use crate::error::{LaunchError, Result};
 use crate::heroic::{HeroicSettings, RuntimeInput, WineVersion, windows_runtime};
 use crate::paths;
 use crate::plan::{LaunchPlan, PlanArg};
-use crate::proc::Matcher;
+use crate::proc::{Matcher, is_browser};
 use crate::settings::LaunchSettings;
 use crate::spawn::spawn_plan;
 use crate::strategy::{BoxFuture, LaunchStrategy, STEP_STARTING, StartCtx, Started};
@@ -67,6 +67,14 @@ impl ManualEntry {
             k => k,
         }
     }
+
+    /// Is this "game" a web browser (`chromium --app=...`, `flatpak run org.mozilla.firefox`)?
+    pub fn is_browser(&self) -> bool {
+        std::iter::once(&self.exe).chain(&self.args).any(|word| {
+            let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+            is_browser(name) || name.rsplit('.').next().is_some_and(is_browser)
+        })
+    }
 }
 
 pub struct ManualStrategy {
@@ -126,7 +134,7 @@ impl ManualStrategy {
                 let prefix = entry
                     .prefix
                     .clone()
-                    .unwrap_or_else(|| paths::data_home().join("grapple").join("prefixes").join(game.id.store_id()));
+                    .unwrap_or_else(|| s.prefix_dir.join(game.id.store_id()));
                 let settings = HeroicSettings {
                     wine_version: WineVersion {
                         bin: proton.to_string_lossy().into_owned(),
@@ -229,7 +237,8 @@ impl LaunchStrategy for ManualStrategy {
         Box::pin(async move {
             let entry = self.settings.manual.get(&game.id).cloned();
             if let Some(e) = &entry {
-                if e.effective_kind() == ManualKind::AppImage {
+                // A downloaded program often comes without the permission to run.
+                if matches!(e.effective_kind(), ManualKind::AppImage | ManualKind::Native) {
                     ensure_executable(Path::new(&e.exe))?;
                 }
                 if e.effective_kind() == ManualKind::Windows && !cfg!(windows) {
@@ -250,7 +259,8 @@ impl LaunchStrategy for ManualStrategy {
             let spawned = spawn_plan(&plan, None, Some(&log), &ctx.proc)?;
             let windows = !cfg!(windows) && entry.as_ref().is_some_and(|e| e.effective_kind() == ManualKind::Windows);
             Ok(Started {
-                matcher: Matcher { game: game.id.clone(), root: Some((spawned.pid, spawned.starttime)) },
+                matcher: Matcher::spawned(game.id.clone(), spawned.pid, spawned.starttime)
+                    .browser(entry.as_ref().is_some_and(ManualEntry::is_browser)),
                 child_exit: Some(spawned.exit),
                 appear_timeout: Duration::from_secs(30),
                 min_alive: Duration::from_millis(1500),
@@ -271,7 +281,7 @@ fn ensure_executable(_p: &Path) -> Result<()> {
 #[cfg(not(windows))]
 fn ensure_executable(p: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(p).map_err(|_| LaunchError::Missing { what: "the AppImage", detail: p.display().to_string() })?;
+    let meta = std::fs::metadata(p).map_err(|_| LaunchError::Missing { what: "the program", detail: p.display().to_string() })?;
     let mode = meta.permissions().mode();
     if mode & 0o100 == 0 {
         let mut perms = meta.permissions();
@@ -284,6 +294,15 @@ fn ensure_executable(p: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_added_as_a_game_is_known_as_one() {
+        let e = |exe: &str, args: &[&str]| ManualEntry { exe: exe.into(), args: args.iter().map(|a| a.to_string()).collect(), ..Default::default() };
+        assert!(e("/usr/bin/chromium", &["--app=https://example.test"]).is_browser());
+        assert!(e("C:\\Program Files\\Mozilla Firefox\\firefox.exe", &[]).is_browser());
+        assert!(e("flatpak", &["run", "org.mozilla.firefox"]).is_browser());
+        assert!(!e("/games/Celeste/Celeste", &["--browser=firefox"]).is_browser());
+    }
 
     #[test]
     fn windows_refuses_what_it_cannot_run() {

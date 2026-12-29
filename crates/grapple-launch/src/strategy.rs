@@ -6,8 +6,6 @@ use grapple_core::{Game, LaunchEvent};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
@@ -17,8 +15,8 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct StartCtx {
     pub events: mpsc::Sender<LaunchEvent>,
     pub proc: ProcFs,
-    /// Set to true when Grapple itself starts the Steam client (so "close Steam when I quit" knows it may).
-    pub steam_started_by_us: Arc<AtomicBool>,
+    /// Told when Grapple itself starts the Steam client (so "close Steam when I quit" knows it may).
+    pub our_steam: crate::steam::OurSteam,
     /// Where per-game logs go.
     pub log_dir: PathBuf,
 }
@@ -37,7 +35,7 @@ pub struct Started {
     pub child_exit: Option<watch::Receiver<Option<i32>>>,
     /// Give up if no game process shows up in this time.
     pub appear_timeout: Duration,
-    /// If the spawned process dies before this much time, the launch counts as failed.
+    /// The game counts as running once it has been alive this long; if nothing of it is before that, the launch failed.
     pub min_alive: Duration,
     pub log: Option<PathBuf>,
     /// Label of the last step, marked done when the game is running.

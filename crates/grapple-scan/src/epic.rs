@@ -16,8 +16,12 @@ use std::path::{Path, PathBuf};
 const COVER_SUFFIXES: &[&str] = &["?h=400&resize=1&w=300", ""];
 const HERO_SUFFIXES: &[&str] = &[""];
 
-pub fn scan(legendary: &Path, heroic: Option<&Path>, warnings: &mut Vec<String>) -> Vec<Game> {
-    let installed = read_json(&legendary.join("installed.json"), warnings);
+/// The games, and whether the lists of installed and owned games could be read.
+pub fn scan(legendary: &Path, heroic: Option<&Path>, warnings: &mut Vec<String>) -> (Vec<Game>, bool) {
+    let list = legendary.join("installed.json");
+    let installed = read_json(&list, warnings);
+    // No file: nothing was ever installed. A file that is there and says nothing (half written) is a failure.
+    let mut complete = matches!(installed, Some(Value::Object(_) | Value::Array(_))) || !list.exists();
     let installed = match installed {
         Some(Value::Object(m)) => m,
         Some(Value::Array(a)) => a
@@ -28,16 +32,24 @@ pub fn scan(legendary: &Path, heroic: Option<&Path>, warnings: &mut Vec<String>)
     };
 
     let mut metadata: HashMap<String, Value> = HashMap::new();
-    if let Ok(rd) = std::fs::read_dir(legendary.join("metadata")) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("json") {
-                continue;
-            }
-            if let Some(v) = read_json(&p, warnings)
-                && let Some(app) = v.get("app_name").and_then(Value::as_str) {
-                    metadata.insert(app.to_string(), v);
+    let dir = legendary.join("metadata");
+    match std::fs::read_dir(&dir) {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) != Some("json") {
+                    continue;
                 }
+                if let Some(v) = read_json(&p, warnings)
+                    && let Some(app) = v.get("app_name").and_then(Value::as_str) {
+                        metadata.insert(app.to_string(), v);
+                    }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            warnings.push(format!("epic: cannot read {}: {e}", dir.display()));
+            complete = false;
         }
     }
 
@@ -104,7 +116,7 @@ pub fn scan(legendary: &Path, heroic: Option<&Path>, warnings: &mut Vec<String>)
         });
     }
     games.sort_by(|a, b| a.sort_name.cmp(&b.sort_name).then_with(|| a.id.cmp(&b.id)));
-    games
+    (games, complete)
 }
 
 /// Add the games the Epic Games Launcher installed (Windows). A game legendary already has installed stays as

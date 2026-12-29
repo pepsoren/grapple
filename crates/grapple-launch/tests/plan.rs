@@ -10,6 +10,7 @@ use grapple_core::{Art, Game, GameId, Store};
 use grapple_launch::epic::{EpicStrategy, PlanIdentity};
 use grapple_launch::manual::{ManualEntry, ManualKind, ManualStrategy};
 use grapple_launch::plan::{PlanArg, Secret};
+use grapple_core::steam::SteamKind;
 use grapple_launch::steam::{SteamLaunchVia, SteamSettings, SteamStrategy};
 use grapple_launch::LaunchSettings;
 use std::path::Path;
@@ -153,8 +154,42 @@ fn epic_plan_errors_are_clear() {
 }
 
 #[test]
+fn an_epic_game_heroic_never_set_up_gets_grapples_prefix() {
+    let dir = tempfile::tempdir().unwrap();
+    epic_tree(dir.path(), r#","winePrefix":"""#, "");
+    let mut s = settings(dir.path());
+    s.prefix_dir = dir.path().join("prefixes");
+    let mut strat = EpicStrategy::new(s);
+    strat.path_var = String::new();
+    let plan = strat.plan("Sugar", &PlanIdentity::Placeholder, false, None).unwrap();
+    assert_eq!(plan.env["WINEPREFIX"], dir.path().join("prefixes/Sugar").to_str().unwrap());
+    assert_eq!(plan.env["STEAM_COMPAT_DATA_PATH"], plan.env["WINEPREFIX"]);
+}
+
+#[test]
+fn an_epic_launcher_install_beats_an_old_heroic_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    epic_tree(dir.path(), "", "");
+    let new = dir.path().join("Epic Games/rl");
+    std::fs::create_dir_all(&new).unwrap();
+    write(
+        &dir.path().join("egl/EpicGamesLauncher/Data/Manifests/1.item"),
+        &format!(r#"{{"AppName":"Sugar","MainGameAppName":"Sugar","DisplayName":"RL","InstallLocation":"{}","LaunchExecutable":"New.exe"}}"#, new.display()),
+    );
+    let mut s = settings(dir.path());
+    s.egl_dir = Some(dir.path().join("egl"));
+    let strat = EpicStrategy::new(s);
+    let (install, meta, egl) = strat.install_of("Sugar").unwrap();
+    assert_eq!((install.install_path, install.executable.as_str(), egl.is_some()), (new, "New.exe", true));
+    assert_eq!(meta.namespace, "ns77", "legendary's metadata is still used");
+    // Heroic's copy is there: it stays the one that starts.
+    std::fs::create_dir_all(dir.path().join("rl")).unwrap();
+    assert!(strat.install_of("Sugar").unwrap().2.is_none());
+}
+
+#[test]
 fn steam_plans_follow_the_flags_in_one_place() {
-    let mut s = SteamSettings::default();
+    let mut s = SteamSettings::of(SteamKind::Native, Path::new("/home/x"));
     let strat = SteamStrategy::new(s.clone());
     let g = game(Store::Steam, "730");
     assert_eq!(strat.plan(&g, true).display_command(), "steam -applaunch 730");
@@ -164,6 +199,8 @@ fn steam_plans_follow_the_flags_in_one_place() {
     s.flags.launch_via = SteamLaunchVia::RunGameIdUrl;
     let strat = SteamStrategy::new(s);
     assert_eq!(strat.plan(&g, true).display_command(), "steam steam://rungameid/730");
+    let strat = SteamStrategy::new(SteamSettings::of(SteamKind::Flatpak, Path::new("/home/x")));
+    assert_eq!(strat.plan(&g, true).display_command(), "flatpak run com.valvesoftware.Steam -applaunch 730");
 }
 
 #[test]

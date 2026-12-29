@@ -1,7 +1,7 @@
 mod common;
 use common::*;
-use grapple_core::{GameStatus, Store};
-use grapple_scan::{ScanConfig, ScanResult, scan_all};
+use grapple_core::{Db, GameStatus, Store};
+use grapple_scan::{ScanConfig, ScanResult, StoreRead, scan_all};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
@@ -129,6 +129,66 @@ fn steam_without_appinfo_falls_back_to_installed_and_warns() {
     let r = scan_all(&steam_only(root));
     assert_eq!(r.games.len(), 3);
     assert!(r.warnings.iter().any(|w| w.contains("not an appinfo")), "{:?}", r.warnings);
+}
+
+fn ids(db: &Db) -> Vec<String> {
+    db.games().unwrap().into_iter().map(|g| g.id.0).collect()
+}
+
+#[test]
+fn a_failed_steam_scan_leaves_the_library_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = build_steam(tmp.path());
+    let db = Db::open_in_memory().unwrap();
+    let scan = |cfg: &ScanConfig| {
+        let r = scan_all(cfg);
+        db.replace_games_except(&r.games, &r.unread()).unwrap();
+        r
+    };
+    assert_eq!(scan(&steam_only(root.clone())).steam, StoreRead::Complete);
+    let before = db.games().unwrap();
+    assert_eq!(before.len(), 5);
+
+    // Steam's folder is gone: its drive is not mounted yet, say.
+    assert_eq!(scan(&ScanConfig::default()).steam, StoreRead::NotFound);
+    assert_eq!(db.games().unwrap(), before);
+    for broken in ["appcache/appinfo.vdf", "steamapps/libraryfolders.vdf"] {
+        let file = root.join(broken);
+        let good = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"half a fi").unwrap();
+        assert_eq!(scan(&steam_only(root.clone())).steam, StoreRead::Failed, "{broken}");
+        assert_eq!(db.games().unwrap(), before, "{broken}");
+        std::fs::write(&file, good).unwrap();
+    }
+
+    // A game that is really gone goes with the next good scan.
+    std::fs::remove_dir_all(root.join("appcache/librarycache/400")).unwrap();
+    assert_eq!(scan(&steam_only(root)).steam, StoreRead::Complete);
+    assert!(!ids(&db).contains(&"steam:400".to_string()));
+}
+
+#[test]
+fn a_half_written_epic_list_leaves_the_library_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (heroic, leg) = build_epic(tmp.path());
+    let cfg = ScanConfig { steam_root: None, heroic_config: Some(heroic), legendary_dir: Some(leg.clone()), egl_dir: None };
+    let db = Db::open_in_memory().unwrap();
+    let r = scan_all(&cfg);
+    assert_eq!((r.epic, r.unread()), (StoreRead::Complete, vec![Store::Steam]), "one bad metadata file is no failure");
+    db.replace_games_except(&r.games, &r.unread()).unwrap();
+    let before = db.games().unwrap();
+
+    std::fs::write(leg.join("installed.json"), r#"{"Sugar": {"app_na"#).unwrap();
+    let r = scan_all(&cfg);
+    assert_eq!(r.epic, StoreRead::Failed);
+    db.replace_games_except(&r.games, &r.unread()).unwrap();
+    assert_eq!(db.games().unwrap(), before);
+
+    // No list at all: nothing is installed, and that is the truth.
+    std::fs::remove_file(leg.join("installed.json")).unwrap();
+    let r = scan_all(&cfg);
+    assert_eq!(r.epic, StoreRead::Complete);
+    assert!(r.games.iter().all(|g| !g.installed));
 }
 
 #[test]

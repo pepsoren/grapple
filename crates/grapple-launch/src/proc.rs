@@ -69,6 +69,23 @@ pub fn is_helper(comm: &str) -> bool {
 /// Windows programs that sit next to a game (crash reporters, the console host) and may outlive it briefly.
 const WINDOWS_HELPERS: &[&str] = &["conhost.exe", "UnityCrashHandler64.exe", "UnityCrashHandler32.exe", "CrashReportClient.exe", "werfault.exe"];
 
+/// Web browsers. A game that opens a link starts one when none is running: it carries the game's environment and hangs
+/// in its process tree, but it is not the game (see [`Matcher::browser`]).
+pub fn is_browser(name: &str) -> bool {
+    // Linux cuts process names off after 15 characters.
+    const BROWSERS: &[&str] = &[
+        "firefox", "firefox-bin", "firefox-esr", "firefox-nightly", "librewolf", "waterfox", "floorp", "zen-bin", "zen-browser",
+        "chrome", "google-chrome", "google-chrome-s", "chromium", "chromium-browser", "chromium-browse", "brave", "brave-browser",
+        "brave-browser-s", "vivaldi", "vivaldi-bin", "vivaldi-stable", "opera", "msedge", "microsoft-edge", "microsoft-edge-",
+        "iexplore", "epiphany", "falkon", "konqueror", "qutebrowser",
+    ];
+    let n = name.to_ascii_lowercase();
+    let n = n.strip_suffix(".exe").unwrap_or(&n).trim_start_matches('.');
+    // NixOS: `.firefox-wrapped`, cut off.
+    let n = n.split_once("-wrap").map_or(n, |(n, _)| n);
+    BROWSERS.contains(&n)
+}
+
 /// Processes Grapple must never signal. Steam itself and its helpers: closing Steam is `steam -shutdown`.
 pub fn is_protected(comm: &str) -> bool {
     matches!(comm, "steam" | "steamwebhelper" | "steam.sh" | "systemd" | "init")
@@ -214,6 +231,12 @@ impl ProcFs {
         let bytes = std::fs::read(self.root.join(pid.to_string()).join("cmdline")).ok()?;
         let first = bytes.split(|b| *b == 0).next()?;
         (!first.is_empty()).then(|| String::from_utf8_lossy(first).into_owned())
+    }
+
+    /// The pid a process has inside its own sandbox (the last one of `NSpid`; the same pid when it is in none).
+    fn inner_pid(&self, pid: u32) -> Option<u32> {
+        let s = std::fs::read_to_string(self.root.join(pid.to_string()).join("status")).ok()?;
+        s.lines().find_map(|l| l.strip_prefix("NSpid:"))?.split_whitespace().last()?.parse().ok()
     }
 
     /// Read one process fully (stat + tags). `None` if it vanished.
@@ -369,11 +392,42 @@ pub struct Matcher {
     pub game: GameId,
     /// For games Grapple spawned itself: the root process and its start time (guards against pid reuse).
     pub root: Option<(u32, u64)>,
+    /// The game itself is a web browser (one added by hand). Otherwise browsers and their children never belong to it.
+    pub browser: bool,
 }
 
 impl Matcher {
     pub fn new(game: GameId) -> Self {
-        Matcher { game, root: None }
+        Matcher { game, root: None, browser: false }
+    }
+
+    /// A game Grapple spawned: its process and that one's start time.
+    pub fn spawned(game: GameId, pid: u32, starttime: u64) -> Self {
+        Matcher { root: Some((pid, starttime)), ..Matcher::new(game) }
+    }
+
+    pub fn browser(self, browser: bool) -> Self {
+        Matcher { browser, ..self }
+    }
+
+    /// Is `p` a browser the game opened, or a part of one? Goes up from `p` as long as the processes are the game's, so
+    /// a browser that the game was started *from* does not count.
+    fn opened_browser(&self, scan: &Scanner, members: &HashSet<u32>, p: &ProcInfo) -> bool {
+        let is_game = |(pid, start): (u32, u64)| scan.get(pid).is_some_and(|r| r.starttime == start && is_browser(&r.comm));
+        if self.browser || self.root.is_some_and(is_game) {
+            return false;
+        }
+        let mut cur = p;
+        for _ in 0..64 {
+            if is_browser(&cur.comm) {
+                return true;
+            }
+            match scan.get(cur.ppid) {
+                Some(up) if members.contains(&up.pid) || self.tag_match(up) => cur = up,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Does this process belong to the game by its own markers (not by tree position)?
@@ -404,11 +458,14 @@ impl Matcher {
                 let Some(p) = scan.get(*pid) else { return false };
                 let by_tree = match self.root {
                     Some((root, start)) => {
-                        (p.pid == root && p.starttime == start) || (members.contains(&p.ppid) && parent_not_newer(scan, p))
+                        (p.pid == root && p.starttime == start)
+                            || (members.contains(&p.ppid) && parent_not_newer(scan, p))
+                            // A small starter that is gone already (Windows keeps its pid as the parent).
+                            || (p.ppid == root && p.starttime >= start && scan.get(root).is_none())
                     }
                     None => false,
                 };
-                if by_tree || self.tag_match(p) {
+                if (by_tree || self.tag_match(p)) && !self.opened_browser(scan, members, p) {
                     members.insert(*pid);
                     false
                 } else {
@@ -421,9 +478,10 @@ impl Matcher {
         }
     }
 
-    /// Drop members that exited.
+    /// Drop members that exited, or turned into a browser (`xdg-open` becomes one).
     pub fn prune(&self, scan: &Scanner, members: &mut HashSet<u32>) {
-        members.retain(|pid| scan.get(*pid).is_some_and(|p| p.alive()));
+        let before = members.clone();
+        members.retain(|pid| scan.get(*pid).is_some_and(|p| p.alive() && !self.opened_browser(scan, &before, p)));
     }
 
     /// All current processes of the game, found from scratch (used when adopting a game after a restart).
@@ -452,10 +510,12 @@ pub fn store_of(id: &GameId) -> Store {
 
 /// Members that count: alive and not a leftover helper.
 pub fn significant(scan: &Scanner, members: &HashSet<u32>) -> Vec<u32> {
+    // Steam's `reaper` only waits for whatever the game started, a browser included.
+    let waits = |p: &ProcInfo| p.comm == "reaper" && p.tags.steam_app.is_some();
     members
         .iter()
         .copied()
-        .filter(|pid| scan.get(*pid).is_some_and(|p| p.alive() && !is_helper(&p.comm) && !is_protected(&p.comm)))
+        .filter(|pid| scan.get(*pid).is_some_and(|p| p.alive() && !is_helper(&p.comm) && !is_protected(&p.comm) && !waits(p)))
         .collect()
 }
 
@@ -474,8 +534,9 @@ pub fn terminate(scan: &Scanner, pids: &HashSet<u32>, never: &HashSet<u32>) -> u
 
 /// What Windows has instead of SIGTERM: `WM_CLOSE` to the windows of `pids` (skipping anything protected and
 /// ourselves), then, after [`crate::winproc::live::CLOSE_GRACE`], `TerminateProcess` for those of them that are
-/// still running (the same process: start times are compared). Steam is never touched. Returns how many processes
-/// were asked.
+/// still running (the same process: start times are compared). Not while one of them still has a window that answers:
+/// the game may be asking "save before quitting?", so it stays and goes on counting as running. Steam is never
+/// touched. Returns how many processes were asked.
 #[cfg(windows)]
 pub fn terminate(scan: &Scanner, pids: &HashSet<u32>, never: &HashSet<u32>) -> usize {
     use crate::winproc::live;
@@ -490,6 +551,11 @@ pub fn terminate(scan: &Scanner, pids: &HashSet<u32>, never: &HashSet<u32>) -> u
     let starts: Vec<(u32, u64)> = chosen.iter().filter_map(|pid| scan.get(*pid).map(|p| (*pid, p.starttime))).collect();
     std::thread::spawn(move || {
         std::thread::sleep(live::CLOSE_GRACE);
+        let left: HashSet<u32> = starts.iter().filter(|(pid, start)| live::creation_time(*pid) == *start).map(|(pid, _)| *pid).collect();
+        if live::has_answering_window(&left) {
+            tracing::info!("the game was asked to close and still has a window that answers: leaving it open");
+            return;
+        }
         for (pid, start) in starts {
             if live::terminate_if_same(pid, start) {
                 tracing::info!("ended pid {pid}: still running {} s after it was asked to close", live::CLOSE_GRACE.as_secs());
@@ -523,6 +589,13 @@ pub fn steam_pid(fs: &ProcFs, pid_file: &Path) -> Option<u32> {
     let pid: u32 = std::fs::read_to_string(pid_file).ok()?.trim().parse().ok()?;
     let (comm, state, _, _) = fs.stat(pid)?;
     (comm == "steam" && !matches!(state, 'Z' | 'X')).then_some(pid)
+}
+
+/// [`steam_pid`] for the Flatpak: it runs in a sandbox with its own pids, and its pid file holds the pid it has there.
+pub fn sandboxed_steam_pid(fs: &ProcFs, pid_file: &Path) -> Option<u32> {
+    let inner: u32 = std::fs::read_to_string(pid_file).ok()?.trim().parse().ok()?;
+    let is_steam = |pid: u32| fs.stat(pid).is_some_and(|(comm, state, _, _)| comm == "steam" && !matches!(state, 'Z' | 'X'));
+    fs.pids().into_iter().find(|pid| is_steam(*pid) && fs.inner_pid(*pid) == Some(inner))
 }
 
 /// The running Steam client: the pid Steam writes to `HKCU\Software\Valve\Steam\ActiveProcess\pid` (0 once it
@@ -597,7 +670,7 @@ mod tests {
         let found = m.find_all(&scan);
         assert_eq!(found, HashSet::from([20, 21, 22]));
         // wineserver lingers but does not keep a session alive on its own
-        assert_eq!(significant(&scan, &found).len(), 2);
+        assert_eq!(significant(&scan, &found), [21]);
         let only_helper: HashSet<u32> = HashSet::from([22]);
         assert!(significant(&scan, &only_helper).is_empty());
 
@@ -638,7 +711,7 @@ mod tests {
         fake_proc(p, 200, "unrelated", 1, 2000, &[], &[]);
         let mut scan = Scanner::new(ProcFs::at(p));
         scan.refresh();
-        let m = Matcher { game: GameId::new(Store::Manual, "x"), root: Some((100, 1000)) };
+        let m = Matcher::spawned(GameId::new(Store::Manual, "x"), 100, 1000);
         let mut members = HashSet::new();
         let pending = scan.take_pending();
         m.grow(&scan, &mut members, &pending);
@@ -656,6 +729,91 @@ mod tests {
         let delta = scan.refresh();
         assert!(delta.gone.contains(&100) && delta.new.contains(&100));
         assert!(!m.root_alive(&scan));
+    }
+
+    #[test]
+    fn a_child_of_a_starter_that_is_gone_is_the_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        // Windows: the starter (100) has exited, its child still names it as the parent.
+        fake_proc(p, 102, "game.exe", 100, 1002, &[], &[]);
+        fake_proc(p, 103, "older.exe", 100, 900, &[], &[]);
+        let mut scan = Scanner::new(ProcFs::at(p));
+        scan.refresh();
+        let m = Matcher::spawned(GameId::new(Store::Manual, "x"), 100, 1000);
+        assert_eq!(m.find_all(&scan), HashSet::from([102]), "not one from before the starter");
+        // The pid belongs to somebody else now: nobody knows whose child it is.
+        fake_proc(p, 100, "other.exe", 1, 1001, &[], &[]);
+        scan.refresh();
+        assert!(m.find_all(&scan).is_empty());
+    }
+
+    #[test]
+    fn browsers_are_told_by_name() {
+        for n in ["firefox", "chrome.exe", "msedge.exe", "Brave.exe", ".firefox-wrappe", ".chromium-wrapp", "chromium-browse"] {
+            assert!(is_browser(n), "{n}");
+        }
+        for n in ["steamwebhelper", "msedgewebview2.exe", "Operation.exe", "FirefoxGame", "cs2", ""] {
+            assert!(!is_browser(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_browser_the_game_opened_is_not_the_game() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let env = [("GRAPPLE_GAME", "manual:x")];
+        // The desktop's browser started the game's launcher; the game then opened its own.
+        fake_proc(p, 50, "firefox", 1, 500, &[], &[]);
+        fake_proc(p, 100, "game", 50, 1000, &env, &[]);
+        fake_proc(p, 101, "xdg-open", 100, 1001, &env, &[]);
+        let id = GameId::new(Store::Manual, "x");
+        let mut scan = Scanner::new(ProcFs::at(p));
+        scan.refresh();
+        let m = Matcher::spawned(id.clone(), 100, 1000);
+        let mut members = m.find_all(&scan);
+        assert_eq!(members, HashSet::from([100, 101]));
+
+        // xdg-open turns into the browser, which starts its own processes.
+        fake_proc(p, 101, "firefox", 100, 1001, &env, &[]);
+        fake_proc(p, 102, "Isolated Web Co", 101, 1002, &env, &[]);
+        let delta = scan.refresh();
+        m.prune(&scan, &mut members);
+        m.grow(&scan, &mut members, &delta.new);
+        assert_eq!(members, HashSet::from([100]));
+        assert_eq!(Matcher::new(id.clone()).find_all(&scan), HashSet::from([100]), "found from scratch too");
+
+        // A browser added as a game is that game, however it is found.
+        assert_eq!(Matcher::new(id.clone()).browser(true).find_all(&scan), HashSet::from([100, 101, 102]));
+        assert_eq!(Matcher::spawned(id, 101, 1001).find_all(&scan), HashSet::from([100, 101, 102]));
+    }
+
+    #[test]
+    fn a_browser_left_behind_does_not_keep_a_steam_game_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        fake_proc(p, 20, "reaper", 10, 200, &[], &["reaper", "SteamLaunch", "AppId=730", "--", "/x/cs2"]);
+        fake_proc(p, 22, "chrome", 20, 202, &[("SteamAppId", "730")], &[]);
+        let mut scan = Scanner::new(ProcFs::at(p));
+        scan.refresh();
+        let m = Matcher::new(GameId::new(Store::Steam, "730"));
+        assert!(significant(&scan, &m.find_all(&scan)).is_empty());
+    }
+
+    #[test]
+    fn finds_a_sandboxed_steam_by_the_pid_it_sees_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("proc");
+        let pid_file = dir.path().join("steam.pid");
+        fake_proc(&p, 40, "bash", 1, 100, &[], &[]);
+        for (pid, inner) in [(5000, 31), (5001, 40)] {
+            fake_proc(&p, pid, "steam", 1, 100, &[], &[]);
+            std::fs::write(p.join(pid.to_string()).join("status"), format!("Name:\tsteam\nNSpid:\t{pid}\t{inner}\n")).unwrap();
+        }
+        let fs = ProcFs::at(&p);
+        assert_eq!(sandboxed_steam_pid(&fs, &pid_file), None);
+        std::fs::write(&pid_file, "40\n").unwrap();
+        assert_eq!(sandboxed_steam_pid(&fs, &pid_file), Some(5001));
     }
 
     #[test]

@@ -100,7 +100,7 @@ impl LaunchStrategy for GrappleStrategy {
             let log = ctx.log_dir.join(format!("grapple-{}.log", game.id.store_id()));
             let spawned = spawn_detached(&plan.program, &plan.resolve_args(None), &env, plan.cwd.as_deref(), Some(&log), &ctx.proc)?;
             Ok(Started {
-                matcher: Matcher { game: game.id.clone(), root: Some((spawned.pid, spawned.starttime)) },
+                matcher: Matcher::spawned(game.id.clone(), spawned.pid, spawned.starttime),
                 child_exit: Some(spawned.exit),
                 appear_timeout: Duration::from_secs(30),
                 min_alive: Duration::from_millis(1500),

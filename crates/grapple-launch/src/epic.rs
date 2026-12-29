@@ -55,16 +55,25 @@ impl EpicStrategy {
         EpicStrategy { settings, path_var: crate::env::child_path() }
     }
 
-    /// The game's install: legendary's (Heroic's) first, then the Epic Games Launcher's (`Some` third value).
+    /// The game's install: legendary's (Heroic's) first, then the Epic Games Launcher's (`Some` third value). An entry
+    /// of legendary's whose folder is gone gives way to an install of the launcher's that is there.
     pub fn install_of(&self, app_name: &str) -> Result<(InstalledGame, GameMeta, Option<grapple_core::egl::EglGame>)> {
         let s = &self.settings;
+        let egl = || s.egl_dir.as_deref().and_then(|d| grapple_core::egl::find(d, app_name));
+        let from_launcher = |g: grapple_core::egl::EglGame| {
+            let meta = GameMeta::load(&s.legendary_dir, app_name).unwrap_or_else(|_| GameMeta::from_egl(&g));
+            (InstalledGame::from_egl(&g), meta, Some(g))
+        };
         match InstalledGame::load(&s.legendary_dir, app_name) {
-            Ok(install) => Ok((install, GameMeta::load(&s.legendary_dir, app_name)?, None)),
-            Err(e @ (LaunchError::NotInstalled(_) | LaunchError::Read { .. })) => {
-                let Some(g) = s.egl_dir.as_deref().and_then(|d| grapple_core::egl::find(d, app_name)) else { return Err(e) };
-                let meta = GameMeta::load(&s.legendary_dir, app_name).unwrap_or_else(|_| GameMeta::from_egl(&g));
-                Ok((InstalledGame::from_egl(&g), meta, Some(g)))
+            Ok(install) => {
+                if !install.install_path.exists()
+                    && let Some(g) = egl().filter(|g| g.install_location.exists())
+                {
+                    return Ok(from_launcher(g));
+                }
+                Ok((install, GameMeta::load(&s.legendary_dir, app_name)?, None))
             }
+            Err(e @ (LaunchError::NotInstalled(_) | LaunchError::Read { .. })) => egl().map(from_launcher).ok_or(e),
             Err(e) => Err(e),
         }
     }
@@ -84,6 +93,10 @@ impl EpicStrategy {
         if let Some(bin) = s.proton_per_game.get(&game_id_of(app_name)) {
             let name = bin.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             heroic.wine_version = crate::heroic::WineVersion { bin: bin.to_string_lossy().into_owned(), name, kind: "proton".into() };
+        }
+        // A game Heroic never set up (grapple installed it) gets a prefix of grapple's own.
+        if heroic.wine_prefix.replace('\'', "").is_empty() {
+            heroic.wine_prefix = s.prefix_dir.join(app_name).to_string_lossy().into_owned();
         }
         let want_mangohud = wrap.is_some_and(|w| w.mangohud);
         let mangohud = if want_mangohud { crate::paths::which_in("mangohud", &self.path_var) } else { None };
@@ -243,7 +256,7 @@ impl LaunchStrategy for EpicStrategy {
                 ctx.step(STEP_PROTON, false).await;
             }
             let plan = self.plan(&app, &PlanIdentity::Real(identity), offline, ovt.as_deref())?;
-            let prefix = heroic.wine_prefix.replace('\'', "");
+            let prefix = plan.env.get("WINEPREFIX").cloned().unwrap_or_default();
             if cfg!(windows) && s.eos_overlay_games.contains(&game.id) {
                 epic_overlay_windows(&app, s.eos_overlay_dir.as_deref());
             }
@@ -268,7 +281,7 @@ impl LaunchStrategy for EpicStrategy {
             let spawned = spawn_plan(&plan, token.as_ref().map(|t| &t.code), Some(&log), &ctx.proc)?;
             let windows = needs_wine(&install);
             Ok(Started {
-                matcher: Matcher { game: game.id.clone(), root: Some((spawned.pid, spawned.starttime)) },
+                matcher: Matcher::spawned(game.id.clone(), spawned.pid, spawned.starttime),
                 child_exit: Some(spawned.exit),
                 appear_timeout: Duration::from_secs(30),
                 min_alive: Duration::from_millis(2500),

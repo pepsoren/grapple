@@ -160,6 +160,27 @@ async fn server_error_on_refresh_is_a_network_error() {
 }
 
 #[tokio::test]
+async fn only_a_bad_token_means_signed_out() {
+    for (status, body, signed_out) in [
+        (429, "slow down", false),
+        (429, r#"{"errorCode":"errors.com.epicgames.common.throttled"}"#, false),
+        (400, r#"{"errorCode":"errors.com.epicgames.common.throttled"}"#, false),
+        (403, r#"{"errorCode":"errors.com.epicgames.common.missing_permission"}"#, false),
+        (400, r#"{"errorCode":"errors.com.epicgames.account.auth_token.invalid_refresh_token"}"#, true),
+        (400, r#"{"errorCode":"errors.com.epicgames.oauth.corrective_action_required"}"#, true),
+        (401, "{}", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let uj = dir.path().join("user.json");
+        write(&uj, &user_json("2000-01-01T00:00:00.000Z"));
+        let server = MockServer::start(move |_| (status, body.into())).await;
+        let err = EpicAuth::new(api(&server.base), uj).unwrap().game_token().await.unwrap_err();
+        assert_eq!(matches!(err, LaunchError::EpicSignedOut(_)), signed_out, "{status} {body}: {err:?}");
+        assert!(status != 429 || matches!(err, LaunchError::Network(_)), "offline games may still start: {err:?}");
+    }
+}
+
+#[tokio::test]
 async fn missing_login_file_says_to_sign_in() {
     let dir = tempfile::tempdir().unwrap();
     let auth = EpicAuth::new(api("http://127.0.0.1:1"), dir.path().join("user.json")).unwrap();

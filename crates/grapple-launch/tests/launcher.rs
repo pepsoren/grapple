@@ -8,6 +8,7 @@ mod common;
 
 use common::*;
 use grapple_core::{Art, Game, GameId, LaunchEvent, SessionSource, Store};
+use grapple_core::steam::SteamKind;
 use grapple_launch::epic_auth::EpicApi;
 use grapple_launch::manual::{ManualEntry, ManualKind};
 use grapple_launch::steam::{SteamSettings, SteamStrategy};
@@ -44,10 +45,13 @@ fn base_settings(dir: &Path) -> LaunchSettings {
         log_dir: dir.join("logs"),
         // never the real ~/.local/share/umu
         umu_dir: dir.join("umu"),
+        prefix_dir: dir.join("prefixes"),
         poll_interval: Duration::from_millis(100),
         // a `steam` that cannot exist: no test may ever reach the real Steam
         steam: SteamSettings {
             bin: "/nonexistent/steam".into(),
+            kind: SteamKind::Native,
+            bin_args: Vec::new(),
             pid_file: dir.join("steam.pid"),
             shutdown_delay: Duration::from_millis(200),
             ..SteamSettings::default()
@@ -166,6 +170,23 @@ async fn the_game_is_followed_after_its_launcher_process_exits() {
     next_matching(&mut rx, 10, |e| matches!(e, LaunchEvent::Exited { .. })).await;
 }
 
+#[tokio::test]
+async fn a_starter_that_opens_the_game_and_leaves_at_once_is_no_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("start.sh");
+    // Downloaded without the permission to run, too.
+    write(&program, "#!/bin/sh\nsleep 41 &\nexit 0\n");
+    let id = GameId::new(Store::Manual, "t-starter");
+    let mut settings = base_settings(dir.path());
+    settings.manual.insert(id.clone(), ManualEntry { exe: program.to_string_lossy().into_owned(), kind: ManualKind::Native, ..Default::default() });
+    let launcher = Launcher::with_sink(Arc::new(MemorySink::new()), settings);
+    let (tx, mut rx) = mpsc::channel(64);
+    launcher.launch(&game(Store::Manual, "t-starter"), tx).await.unwrap();
+    assert_eq!(launcher.running().len(), 1);
+    launcher.stop(&id).await.unwrap();
+    next_matching(&mut rx, 10, |e| matches!(e, LaunchEvent::Exited { .. })).await;
+}
+
 fn fake_steam(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
     // `steam` stand-in. Records its arguments (one line per call) and, per call, its parent pid and environment.
     // Without `-applaunch` and with no client running it starts a fake client: a script named `steam` (so its
@@ -226,11 +247,16 @@ exit 0
 }
 
 fn steam_launcher(dir: &Path) -> (Launcher, Arc<MemorySink>, PathBuf, PathBuf) {
+    steam_launcher_with(dir, |_| {})
+}
+
+fn steam_launcher_with(dir: &Path, change: impl FnOnce(&mut SteamSettings)) -> (Launcher, Arc<MemorySink>, PathBuf, PathBuf) {
     let (bin, args_file, pid_file) = fake_steam(dir);
     let mut settings = base_settings(dir);
     settings.steam.bin = bin.to_string_lossy().into_owned();
     settings.steam.pid_file = pid_file.clone();
     settings.steam.pipe_file = dir.join("steam.pipe");
+    change(&mut settings.steam);
     let sink = Arc::new(MemorySink::new());
     let launcher = Launcher::with_sink(sink.clone(), settings.clone());
     launcher.set_strategy(Store::Steam, Arc::new(SteamStrategy::new(settings.steam.clone())));
@@ -342,6 +368,110 @@ async fn steam_warm_launch_has_no_silent_flag_and_a_steam_started_by_the_user_st
     assert!(pid_alive(&pid_file));
     user_steam.kill().ok();
     user_steam.wait().ok();
+}
+
+/// Start the fake client by hand, like the player would, and wait until it is ready.
+async fn open_steam(dir: &Path, settings: &SteamSettings) -> std::process::Child {
+    let _ = std::fs::remove_file(&settings.pipe_file);
+    let child = std::process::Command::new(dir.join("client/steam")).arg("60").spawn().unwrap();
+    std::fs::write(&settings.pid_file, child.id().to_string()).unwrap();
+    settings.wait_ready(&Default::default()).await.unwrap();
+    child
+}
+
+#[tokio::test]
+async fn a_steam_the_player_opened_later_is_not_closed() {
+    let _turn = STEAM_TESTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (launcher, _sink, args_file, pid_file) = steam_launcher(dir.path());
+    let steam = launcher.settings().steam.clone();
+    // Grapple starts Steam, the player quits it and opens it again.
+    assert!(steam.start_ready(&Default::default(), launcher.our_steam()).await.unwrap());
+    steam.wait_ready(&Default::default()).await.unwrap();
+    assert!(launcher.our_steam().is_running(&steam, &Default::default()));
+    let ours: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    // SAFETY: the fake client this test started.
+    unsafe { libc::kill(ours, libc::SIGTERM) };
+    let mut players = open_steam(dir.path(), &steam).await;
+    assert!(!launcher.our_steam().is_running(&steam, &Default::default()));
+
+    let g = game(Store::Steam, "999011");
+    let (tx, mut rx) = mpsc::channel(64);
+    launcher.launch(&g, tx).await.unwrap();
+    launcher.stop(&g.id).await.unwrap();
+    next_matching(&mut rx, 10, |e| matches!(e, LaunchEvent::Exited { .. })).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(!std::fs::read_to_string(&args_file).unwrap().contains("-shutdown"));
+    players.kill().ok();
+    players.wait().ok();
+}
+
+#[tokio::test]
+async fn steam_stays_open_while_it_downloads() {
+    let _turn = STEAM_TESTS.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (launcher, _sink, args_file, pid_file) = steam_launcher(dir.path());
+    let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = asked.clone();
+    launcher.set_steam_downloads(move || {
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        true
+    });
+    let g = game(Store::Steam, "999012");
+    let (tx, mut rx) = mpsc::channel(64);
+    launcher.launch(&g, tx).await.unwrap();
+    launcher.stop(&g.id).await.unwrap();
+    next_matching(&mut rx, 10, |e| matches!(e, LaunchEvent::Exited { .. })).await;
+    for _ in 0..50 {
+        if asked.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(asked.load(std::sync::atomic::Ordering::SeqCst), "asked before closing");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!std::fs::read_to_string(&args_file).unwrap().contains("-shutdown"));
+    let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    // SAFETY: the fake client this test started.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+}
+
+#[tokio::test]
+async fn a_steam_that_waits_for_the_player_is_shown() {
+    let _turn = STEAM_TESTS.lock().await;
+    // Never ready, then ready but the game does not come.
+    for never_ready in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (launcher, _sink, args_file, _pid) = steam_launcher_with(dir.path(), |s| {
+            if never_ready {
+                s.boot_timeout = Duration::from_millis(100);
+            } else {
+                s.game_timeout = Duration::from_millis(100);
+                s.flags.applaunch = "-not-now".into();
+            }
+        });
+        let (tx, _rx) = mpsc::channel(64);
+        let err = launcher.launch(&game(Store::Steam, "999013"), tx).await.unwrap_err();
+        assert_eq!(err.to_string(), "Steam may want you to sign in, or it may still be updating");
+        for _ in 0..50 {
+            if std::fs::read_to_string(&args_file).unwrap().contains("steam://open/main") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(std::fs::read_to_string(&args_file).unwrap().contains("steam://open/main"));
+        let settings = launcher.settings();
+        for _ in 0..100 {
+            if settings.steam.is_ready(&settings.proc) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if let Some(pid) = settings.steam.client_pid(&settings.proc) {
+            // SAFETY: the fake client this test started.
+            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        }
+    }
 }
 
 #[tokio::test]

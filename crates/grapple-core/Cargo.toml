@@ -9,6 +9,7 @@ publish.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 rusqlite = { version = "0.40", features = ["bundled"] }
 # Waiting only (src/job.rs, src/ratelimit.rs).
 tokio = { workspace = true, features = ["sync", "time"] }

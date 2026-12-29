@@ -121,29 +121,50 @@ pub fn default_dir() -> Option<PathBuf> {
 
 /// Every installed game the launcher knows, sorted by app name. `epic_dir` is [`default_dir`] (tests: a fixture).
 pub fn installed(epic_dir: &Path) -> Vec<EglGame> {
+    read(epic_dir).0
+}
+
+/// [`installed`], and whether the launcher's files could be read (files that are not there are fine: no games).
+pub fn read(epic_dir: &Path) -> (Vec<EglGame>, bool) {
     let mut out: Vec<EglGame> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(epic_dir.join("EpicGamesLauncher").join("Data").join("Manifests")) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("item")) {
-                continue;
+    let mut readable = true;
+    // What an `.item` file says is no game (DLC, an unfinished install): the install list has no way to tell.
+    let mut refused: Vec<String> = Vec::new();
+    match std::fs::read_dir(epic_dir.join("EpicGamesLauncher").join("Data").join("Manifests")) {
+        Ok(rd) => {
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("item")) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&p) else { continue };
+                match parse_item(&bytes) {
+                    Some(g) if !out.iter().any(|o| o.app_name == g.app_name) => out.push(g),
+                    Some(_) => {}
+                    None => refused.extend(app_name_of(&bytes)),
+                }
             }
-            if let Some(g) = std::fs::read(&p).ok().and_then(|b| parse_item(&b)) {
-                if !out.iter().any(|o| o.app_name == g.app_name) {
+        }
+        Err(e) => readable &= e.kind() == std::io::ErrorKind::NotFound,
+    }
+    match std::fs::read(epic_dir.join("UnrealEngineLauncher").join("LauncherInstalled.dat")) {
+        Ok(bytes) => {
+            readable &= serde_json::from_slice::<Installed>(&bytes).is_ok();
+            for g in parse_launcher_installed(&bytes) {
+                if !out.iter().any(|o| o.app_name == g.app_name) && !refused.contains(&g.app_name) {
                     out.push(g);
                 }
             }
         }
-    }
-    if let Ok(bytes) = std::fs::read(epic_dir.join("UnrealEngineLauncher").join("LauncherInstalled.dat")) {
-        for g in parse_launcher_installed(&bytes) {
-            if !out.iter().any(|o| o.app_name == g.app_name) {
-                out.push(g);
-            }
-        }
+        Err(e) => readable &= e.kind() == std::io::ErrorKind::NotFound,
     }
     out.sort_by(|a, b| a.app_name.cmp(&b.app_name));
-    out
+    (out, readable)
+}
+
+fn app_name_of(item: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(item).ok()?;
+    v.get("AppName")?.as_str().map(str::to_string)
 }
 
 /// One installed game by app name.
@@ -217,5 +238,24 @@ mod tests {
         assert_eq!(all[0].install_location, PathBuf::from("D:\\Epic\\Fortnite"));
         assert_eq!(find(dir.path(), "Fortnite").map(|g| g.namespace), Some("fn".into()));
         assert!(installed(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn what_a_manifest_refuses_does_not_come_back_through_the_install_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifests = dir.path().join("EpicGamesLauncher").join("Data").join("Manifests");
+        let list = dir.path().join("UnrealEngineLauncher").join("LauncherInstalled.dat");
+        std::fs::create_dir_all(&manifests).unwrap();
+        std::fs::create_dir_all(list.parent().unwrap()).unwrap();
+        std::fs::write(manifests.join("game.item"), ITEM).unwrap();
+        std::fs::write(manifests.join("dlc.item"), ITEM.replace(r#""AppName": "Sugar""#, r#""AppName": "SugarDLC""#)).unwrap();
+        let entry = |app: &str| format!(r#"{{"InstallLocation":"C:\\X","AppName":"{app}"}}"#);
+        std::fs::write(&list, format!(r#"{{"InstallationList":[{},{},{}]}}"#, entry("Sugar"), entry("SugarDLC"), entry("Other"))).unwrap();
+        let (games, readable) = read(dir.path());
+        assert_eq!(games.iter().map(|g| g.app_name.as_str()).collect::<Vec<_>>(), ["Other", "Sugar"]);
+        assert!(readable);
+        std::fs::write(&list, r#"{"InstallationList":[{"Inst"#).unwrap();
+        assert!(!read(dir.path()).1, "half written");
+        assert!(read(&dir.path().join("missing")).1, "no launcher is not a failure");
     }
 }

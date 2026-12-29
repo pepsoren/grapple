@@ -157,6 +157,10 @@ pub fn spawn_detached(
         cmd.creation_flags(flags);
         cmd.spawn()
     });
+    #[cfg(windows)]
+    if spawned.as_ref().is_err_and(|e| e.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_ELEVATION_REQUIRED as i32)) {
+        return spawn_as_admin(program, args, cwd, fs);
+    }
     let mut child = spawned.map_err(|source| LaunchError::Spawn { program: program.to_string(), source })?;
     let pid = child.id().ok_or_else(|| LaunchError::Config("process exited before it could be tracked".into()))?;
     let starttime = fs.stat(pid).map(|s| s.3).unwrap_or(0);
@@ -170,6 +174,98 @@ pub fn spawn_detached(
         let _ = tx.send(Some(code));
     });
     Ok(Spawned { pid, starttime, exit: rx })
+}
+
+/// Start a program that asks for administrator rights: Windows puts its question on the screen, and this returns once
+/// it is answered. Such a program gets the user's own environment, and its output is not logged.
+// untested on Windows.
+#[cfg(windows)]
+fn spawn_as_admin(program: &str, args: &[String], cwd: Option<&Path>, fs: &ProcFs) -> Result<Spawned> {
+    use std::ffi::OsStr;
+    use std::io::Error;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED};
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, GetProcessId, INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+    let (verb, file, params) = (wide(OsStr::new("runas")), wide(OsStr::new(program)), wide(OsStr::new(&command_line(args))));
+    let dir = cwd.map(|d| wide(d.as_os_str()));
+    let (started, answer) = std::sync::mpsc::channel::<std::io::Result<u32>>();
+    let (tx, exit) = watch::channel(None);
+    // A thread of its own: the shell wants COM set up, and the exit code is waited for here.
+    std::thread::spawn(move || {
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+            lpVerb: verb.as_ptr(),
+            lpFile: file.as_ptr(),
+            lpParameters: params.as_ptr(),
+            lpDirectory: dir.as_ref().map_or(null(), |d| d.as_ptr()),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        };
+        // SAFETY: this thread's own COM set-up; every string above is NUL-terminated and outlives the call.
+        let ok = unsafe {
+            CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+            ShellExecuteExW(&mut info)
+        };
+        if ok == 0 || info.hProcess.is_null() {
+            let _ = started.send(Err(Error::last_os_error()));
+            return;
+        }
+        let mut code = 0u32;
+        // SAFETY: the process handle ShellExecuteExW returned, closed once and not used after.
+        unsafe {
+            let _ = started.send(Ok(GetProcessId(info.hProcess)));
+            WaitForSingleObject(info.hProcess, INFINITE);
+            GetExitCodeProcess(info.hProcess, &mut code);
+            CloseHandle(info.hProcess);
+        }
+        let _ = tx.send(Some(code as i32));
+    });
+    match answer.recv().unwrap_or_else(|_| Err(Error::other("no answer"))) {
+        Ok(pid) => Ok(Spawned { pid, starttime: fs.stat(pid).map(|s| s.3).unwrap_or(0), exit }),
+        Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => {
+            Err(LaunchError::Config("This game needs administrator rights. Choose Yes when Windows asks.".into()))
+        }
+        Err(source) => Err(LaunchError::Spawn { program: program.to_string(), source }),
+    }
+}
+
+/// Arguments as one Windows command line, quoted so that the program takes them apart the same way again.
+#[cfg(any(windows, test))]
+fn command_line(args: &[String]) -> String {
+    let mut out = String::new();
+    for (i, a) in args.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if !a.is_empty() && !a.contains([' ', '\t', '"']) {
+            out.push_str(a);
+            continue;
+        }
+        out.push('"');
+        let mut slashes = 0;
+        for c in a.chars() {
+            // Backslashes count double in front of a quote, and the quote needs one itself.
+            if c == '"' {
+                out.push_str(&"\\".repeat(slashes + 1));
+            }
+            slashes = if c == '\\' { slashes + 1 } else { 0 };
+            out.push(c);
+        }
+        out.push_str(&"\\".repeat(slashes));
+        out.push('"');
+    }
+    out
 }
 
 /// Spawn with the Windows creation flags of this module (see the module docs). A job object that forbids breaking
@@ -233,4 +329,17 @@ pub fn spawn_outside(program: &str, args: &[String]) -> Result<()> {
 pub fn spawn_plan(plan: &LaunchPlan, code: Option<&Secret>, log: Option<&Path>, fs: &ProcFs) -> Result<Spawned> {
     let args = plan.resolve_args(code);
     spawn_detached(&plan.program, &args, &plan.env, plan.cwd.as_deref(), log, fs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_command_lines_come_apart_again() {
+        let args = ["-w", "", r"C:\My Games\", r#"say "hi""#, r#"a\"b"#, r"C:\x\y.ini"].map(String::from);
+        let line = command_line(&args);
+        assert_eq!(line, r#"-w "" "C:\My Games\\" "say \"hi\"" "a\\\"b" C:\x\y.ini"#);
+        assert_eq!(crate::heroic::split_windows_args(&line), args);
+    }
 }

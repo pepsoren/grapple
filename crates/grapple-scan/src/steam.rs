@@ -70,13 +70,18 @@ pub fn parse_manifest(text: &str, libdir: &Path) -> Option<Manifest> {
 
 /// All library roots: the Steam root itself plus every `path` in `libraryfolders.vdf`.
 pub fn library_dirs(root: &Path) -> Vec<PathBuf> {
+    libraries(root).0
+}
+
+/// [`library_dirs`], and whether the list could be read (no list at all is fine: there is only the root).
+fn libraries(root: &Path) -> (Vec<PathBuf>, bool) {
     let mut dirs = vec![root.to_path_buf()];
-    let text = ["steamapps", "config"]
-        .iter()
-        .find_map(|d| std::fs::read_to_string(root.join(d).join("libraryfolders.vdf")).ok());
-    if let Some(text) = text {
+    let files = ["steamapps", "config"].map(|d| root.join(d).join("libraryfolders.vdf"));
+    let mut complete = !files.iter().any(|f| f.exists());
+    if let Some(text) = files.iter().find_map(|f| std::fs::read_to_string(f).ok()) {
         let v = Vdf::parse(&text);
         if let Some(lf) = v.get("libraryfolders") {
+            complete = true;
             for (key, val) in lf.entries() {
                 if !key.bytes().all(|b| b.is_ascii_digit()) {
                     continue;
@@ -95,13 +100,25 @@ pub fn library_dirs(root: &Path) -> Vec<PathBuf> {
             }
         }
     }
-    dirs
+    (dirs, complete)
 }
 
-fn read_manifests(libs: &[PathBuf]) -> Vec<Manifest> {
+/// Every library's manifests, and whether all libraries could be read. One that is not there (its drive is not
+/// connected) is no failure: its games show as not installed.
+fn read_manifests(libs: &[PathBuf], warnings: &mut Vec<String>) -> (Vec<Manifest>, bool) {
     let mut out: HashMap<u32, Manifest> = HashMap::new();
+    let mut complete = true;
     for lib in libs {
-        let Ok(rd) = std::fs::read_dir(lib.join("steamapps")) else { continue };
+        let dir = lib.join("steamapps");
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                warnings.push(format!("steam: cannot read {}: {e}", dir.display()));
+                complete = false;
+                continue;
+            }
+        };
         for entry in rd.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
@@ -114,7 +131,7 @@ fn read_manifests(libs: &[PathBuf]) -> Vec<Manifest> {
             }
         }
     }
-    out.into_values().collect()
+    (out.into_values().collect(), complete)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -233,9 +250,14 @@ pub fn find_art(dir: &Path, icon_hint: Option<&str>) -> Art {
     Art { cover: f.cover.map(|c| c.1), hero: f.hero, logo: f.logo, icon: f.icon.map(|i| i.1) }
 }
 
-pub fn scan(root: &Path, warnings: &mut Vec<String>) -> Vec<Game> {
-    let libs = library_dirs(root);
-    let manifests = read_manifests(&libs);
+/// The games, and whether everything that says which games there are could be read.
+pub fn scan(root: &Path, warnings: &mut Vec<String>) -> (Vec<Game>, bool) {
+    let (libs, listed) = libraries(root);
+    if !listed {
+        warnings.push("steam: cannot read libraryfolders.vdf; looking in Steam's own folder only".into());
+    }
+    let (manifests, readable) = read_manifests(&libs, warnings);
+    let mut complete = listed && readable;
     let manifest_by_id: HashMap<u32, &Manifest> = manifests.iter().map(|m| (m.appid, m)).collect();
 
     // Known apps: every numeric folder in the library cache, plus whatever is installed.
@@ -251,7 +273,10 @@ pub fn scan(root: &Path, warnings: &mut Vec<String>) -> Vec<Game> {
                 }
             }
         }
-        Err(e) => warnings.push(format!("steam: cannot read {}: {e}", cache_dir.display())),
+        Err(e) => {
+            warnings.push(format!("steam: cannot read {}: {e}", cache_dir.display()));
+            complete = false;
+        }
     }
 
     let metas: Option<HashMap<u32, AppMeta>> = match std::fs::read(root.join("appcache").join("appinfo.vdf")) {
@@ -267,6 +292,9 @@ pub fn scan(root: &Path, warnings: &mut Vec<String>) -> Vec<Game> {
             None
         }
     };
+
+    // Without it nobody knows which of the apps that are not installed are games.
+    complete &= metas.is_some();
 
     let local = read_local_config(root);
     if local.is_empty() {
@@ -318,5 +346,5 @@ pub fn scan(root: &Path, warnings: &mut Vec<String>) -> Vec<Game> {
     // Art lookup is ~5 directory reads per game; serial it is ~9 ms for 164 games, so no threads.
     let mut games: Vec<Game> = ids.iter().filter_map(|&id| build(id)).collect();
     games.sort_by(|a, b| a.sort_name.cmp(&b.sort_name).then_with(|| a.id.cmp(&b.id)));
-    games
+    (games, complete)
 }

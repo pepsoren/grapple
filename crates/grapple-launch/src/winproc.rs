@@ -6,7 +6,8 @@
 //! * an Epic game: under its install folder (legendary's `install_path` or the Epic Games Launcher's
 //!   `InstallLocation`), which also catches Epic games started by the Epic launcher or Heroic;
 //! * a hand-added game: its executable exactly, or its folder when that folder is clearly the game's own (deep
-//!   enough and outside the Windows folder, so `C:\Windows\System32\cmd.exe` never claims every system process).
+//!   enough and outside the Windows folder, so `C:\Windows\System32\cmd.exe` never claims every system process; not
+//!   Downloads or the like, and no other game in it).
 //!
 //! When two Steam apps share an install folder (a game and its playtest), Steam's `RunningAppID` registry value
 //! picks the one Steam is running. Games grapple starts are also followed down their process tree (as on Linux).
@@ -54,9 +55,36 @@ pub fn game_folder(dir: &str, windows_dir: &str) -> bool {
     depth(&d) >= 2 && !(d == w || d.starts_with(&format!("{w}\\")))
 }
 
+/// A folder people put all kinds of programs in: the home folder and what is directly in it (Downloads, Desktop; also
+/// under OneDrive, where Windows gives them translated names), the folders programs install themselves to, and any
+/// Downloads, Desktop or Documents somewhere else.
+fn shared_folder(dir: &str, home: &str) -> bool {
+    let (d, home) = (norm(dir), norm(home));
+    if matches!(d.rsplit('\\').next(), Some("downloads" | "desktop" | "documents")) {
+        return true;
+    }
+    let below = |base: &str| d.strip_prefix(base).filter(|r| r.is_empty() || r.starts_with('\\')).map(|r| r.trim_start_matches('\\').to_string());
+    // Another user's home folder (Public) counts like one's own.
+    let users = home.rsplit_once('\\').and_then(|(users, _)| below(users)).map(|r| r.split_once('\\').map(|(_, r)| r.to_string()).unwrap_or_default());
+    let Some(rel) = below(&home).or(users) else { return false };
+    let first = rel.split('\\').next().unwrap_or_default();
+    depth(&rel) <= 1
+        || (depth(&rel) == 2 && (first.starts_with("onedrive") || first == "appdata"))
+        || rel == "appdata\\local\\programs"
+}
+
 /// Who owns which paths: installed Steam, Epic and grapple games by folder, hand-added games by executable (or folder, see
-/// [`game_folder`]). `windows_dir` is `%SystemRoot%` (`C:\Windows`).
-pub fn owners(games: &[Game], manual: &HashMap<GameId, ManualEntry>, windows_dir: &str) -> Vec<Owner> {
+/// [`game_folder`], when it is not a shared one and holds no other game). `windows_dir` is `%SystemRoot%`
+/// (`C:\Windows`), `home` the user's folder.
+pub fn owners(games: &[Game], manual: &HashMap<GameId, ManualEntry>, windows_dir: &str, home: &str) -> Vec<Owner> {
+    let folder_of = |g: &Game| match g.store {
+        Store::Manual => manual.get(&g.id).and_then(|e| norm(&e.exe).rsplit_once('\\').map(|(d, _)| d.to_string())),
+        _ => g.install_dir.as_deref().filter(|_| g.installed).map(|d| norm(&d.to_string_lossy())),
+    };
+    let folders: Vec<(&GameId, String)> = games.iter().filter_map(|g| Some((&g.id, folder_of(g)?))).collect();
+    let holds_another = |id: &GameId, dir: &str| {
+        folders.iter().any(|(other, d)| *other != id && d.strip_prefix(dir).is_some_and(|r| r.is_empty() || r.starts_with('\\')))
+    };
     let mut out = Vec::new();
     for g in games {
         match g.store {
@@ -75,7 +103,8 @@ pub fn owners(games: &[Game], manual: &HashMap<GameId, ManualEntry>, windows_dir
                 }
                 let exe = norm(&e.exe);
                 let dir = exe.rsplit_once('\\').map(|(d, _)| d.to_string()).unwrap_or_default();
-                let path = if game_folder(&dir, windows_dir) { OwnerPath::Dir(dir) } else { OwnerPath::Exe(exe) };
+                let own = game_folder(&dir, windows_dir) && !shared_folder(&dir, home) && !holds_another(&g.id, &dir);
+                let path = if own { OwnerPath::Dir(dir) } else { OwnerPath::Exe(exe) };
                 out.push(Owner { game: g.id.clone(), path });
             }
         }
@@ -165,9 +194,11 @@ pub mod live {
         GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
         QueryFullProcessImageNameW, TerminateProcess,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, PostMessageW, WM_CLOSE,
+    };
 
-    /// How long a game gets to close after `WM_CLOSE` before it is terminated.
+    /// How long a game gets to close after `WM_CLOSE` before it is terminated (if it has no window that answers).
     pub const CLOSE_GRACE: Duration = Duration::from_secs(10);
 
     #[derive(Debug, Clone)]
@@ -287,12 +318,11 @@ pub mod live {
         }
     }
 
-    /// Ask the processes politely: `WM_CLOSE` to each visible top-level window they own (what clicking the window's
-    /// close button does). Returns the pids that had a window.
-    pub fn close_windows(pids: &HashSet<u32>) -> HashSet<u32> {
+    /// The visible top-level windows of `pids`, each with the pid it belongs to.
+    fn windows_of(pids: &HashSet<u32>) -> Vec<(HWND, u32)> {
         struct Ctx<'a> {
             pids: &'a HashSet<u32>,
-            hit: HashSet<u32>,
+            found: Vec<(HWND, u32)>,
         }
         unsafe extern "system" fn each(hwnd: HWND, lparam: LPARAM) -> i32 {
             // SAFETY: `lparam` is the `Ctx` passed to EnumWindows below, alive for the whole call.
@@ -301,16 +331,32 @@ pub mod live {
             // SAFETY: plain window queries on a window EnumWindows handed us.
             unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
             if ctx.pids.contains(&pid) && unsafe { IsWindowVisible(hwnd) } != 0 {
-                // SAFETY: posting a message never blocks on the target.
-                unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
-                ctx.hit.insert(pid);
+                ctx.found.push((hwnd, pid));
             }
             TRUE
         }
-        let mut ctx = Ctx { pids, hit: HashSet::new() };
+        let mut ctx = Ctx { pids, found: Vec::new() };
         // SAFETY: `each` only uses `ctx` during this call.
         unsafe { EnumWindows(Some(each), &mut ctx as *mut Ctx as LPARAM) };
-        ctx.hit
+        ctx.found
+    }
+
+    /// Ask the processes politely: `WM_CLOSE` to each visible top-level window they own (what clicking the window's
+    /// close button does). Returns the pids that had a window.
+    pub fn close_windows(pids: &HashSet<u32>) -> HashSet<u32> {
+        let mut asked = HashSet::new();
+        for (hwnd, pid) in windows_of(pids) {
+            // SAFETY: posting a message never blocks on the target.
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+            asked.insert(pid);
+        }
+        asked
+    }
+
+    /// Does one of the processes have a visible window that still reacts (Windows does not call it "not responding")?
+    pub fn has_answering_window(pids: &HashSet<u32>) -> bool {
+        // SAFETY: a plain window query.
+        windows_of(pids).into_iter().any(|(hwnd, _)| unsafe { IsHungAppWindow(hwnd) } == 0)
     }
 
     /// End the process `pid` if it is still the one that started at `start` and is not protected.
@@ -375,7 +421,7 @@ mod tests {
         manual.insert(GameId::new(Store::Manual, "a"), ManualEntry { exe: "C:\\Games\\Celeste\\Celeste.exe".into(), ..Default::default() });
         manual.insert(GameId::new(Store::Manual, "b"), ManualEntry { exe: "C:\\Windows\\System32\\cmd.exe".into(), ..Default::default() });
         manual.insert(GameId::new(Store::Manual, "c"), ManualEntry { exe: "notepad".into(), ..Default::default() });
-        let o = owners(&games, &manual, "C:\\Windows");
+        let o = owners(&games, &manual, "C:\\Windows", HOME);
         assert_eq!(
             o.iter().map(|o| (o.game.0.as_str(), o.path.clone())).collect::<Vec<_>>(),
             vec![
@@ -394,9 +440,54 @@ mod tests {
         assert_eq!(tagged("C:\\Program Files (x86)\\Steam\\steam.exe"), None);
     }
 
+    const HOME: &str = "C:\\Users\\Sam";
+
+    #[test]
+    fn shared_folders_belong_to_no_game() {
+        for d in [
+            "C:\\Users\\Sam",
+            "C:\\Users\\Sam\\Downloads",
+            "C:\\Users\\Sam\\Games",
+            "C:\\Users\\Sam\\OneDrive - Personal\\Bureaublad",
+            "C:\\Users\\Sam\\AppData\\Local",
+            "C:\\Users\\Sam\\AppData\\Local\\Programs",
+            "C:\\Users\\Public\\Desktop",
+            "D:\\Stuff\\Downloads",
+        ] {
+            assert!(shared_folder(d, HOME), "{d}");
+        }
+        for d in ["C:\\Users\\Sam\\Downloads\\Celeste", "D:\\Games\\Celeste", "C:\\Program Files\\Celeste", "C:\\Users\\Sam\\AppData\\Local\\Programs\\itch"] {
+            assert!(!shared_folder(d, HOME), "{d}");
+        }
+    }
+
+    #[test]
+    fn a_hand_added_game_in_a_shared_folder_claims_only_itself() {
+        let exes = [
+            ("a", "C:\\Users\\Sam\\Downloads\\game.exe"),
+            ("b", "C:\\Program Files\\solo.exe"),
+            ("c", "D:\\Games\\Pack\\one.exe"),
+            ("d", "D:\\Games\\Pack\\two.exe"),
+            ("e", "D:\\Steam\\steamapps\\common\\tool.exe"),
+            ("f", "D:\\Games\\Celeste\\Celeste.exe"),
+        ];
+        let mut games: Vec<Game> = exes.iter().map(|(id, _)| game(Store::Manual, id, None)).collect();
+        games.push(game(Store::Steam, "1", Some("D:\\Steam\\steamapps\\common\\Hades")));
+        let manual = exes.iter().map(|(id, exe)| (GameId::new(Store::Manual, id), ManualEntry { exe: exe.to_string(), ..Default::default() })).collect();
+        let o = owners(&games, &manual, "C:\\Windows", HOME);
+        let tagged = |exe: &str| owner_of(exe, &o, None).map(|g| g.0);
+        for (id, exe) in exes {
+            assert_eq!(tagged(exe), Some(format!("manual:{id}")));
+        }
+        for other in ["C:\\Users\\Sam\\Downloads\\setup.exe", "C:\\Program Files\\Other\\x.exe", "D:\\Games\\Pack\\three.exe", "D:\\Steam\\steamapps\\common\\New\\x.exe"] {
+            assert_eq!(tagged(other), None, "{other}");
+        }
+        assert_eq!(tagged("D:\\Games\\Celeste\\bin\\helper.exe").as_deref(), Some("manual:f"), "a folder of its own is still the game's");
+    }
+
     #[test]
     fn a_grapple_game_owns_only_its_own_folder() {
-        let o = owners(&[game(Store::Grapple, "desiri", Some("D:\\Games\\Desiri"))], &HashMap::new(), "C:\\Windows");
+        let o = owners(&[game(Store::Grapple, "desiri", Some("D:\\Games\\Desiri"))], &HashMap::new(), "C:\\Windows", HOME);
         let tagged = |exe: &str| owner_of(exe, &o, None).map(|g| g.0);
         assert_eq!(tagged("D:\\Games\\Desiri\\builds\\0.1.7\\Desiri.exe").as_deref(), Some("grapple:desiri"));
         // The same program played from another folder is not grapple's to stop.
@@ -408,7 +499,7 @@ mod tests {
     #[test]
     fn steam_running_app_picks_between_apps_sharing_a_folder() {
         let dir = "C:\\Steam\\steamapps\\common\\Game";
-        let o = owners(&[game(Store::Steam, "200", Some(dir)), game(Store::Steam, "100", Some(dir))], &HashMap::new(), "C:\\Windows");
+        let o = owners(&[game(Store::Steam, "200", Some(dir)), game(Store::Steam, "100", Some(dir))], &HashMap::new(), "C:\\Windows", HOME);
         let exe = "C:\\Steam\\steamapps\\common\\Game\\game.exe";
         assert_eq!(owner_of(exe, &o, Some(200)), Some(GameId::new(Store::Steam, "200")));
         assert_eq!(owner_of(exe, &o, Some(100)), Some(GameId::new(Store::Steam, "100")));

@@ -48,6 +48,8 @@ pub enum Phase {
     Downloading = 1,
     Verifying = 2,
     Installing = 3,
+    /// An update takes over what the old build already has (counted in `copied` and `to_copy`).
+    Copying = 4,
 }
 
 /// Live numbers of a running job (read by the queue's ticker).
@@ -58,6 +60,9 @@ pub struct Progress {
     pub total: AtomicU64,
     /// Every byte received, including retries (for the speed).
     pub network: AtomicU64,
+    /// Bytes copied from the installed build, and how many there are to copy.
+    pub copied: AtomicU64,
+    pub to_copy: AtomicU64,
     phase: AtomicU8,
 }
 
@@ -70,6 +75,7 @@ impl Progress {
             1 => Phase::Downloading,
             2 => Phase::Verifying,
             3 => Phase::Installing,
+            4 => Phase::Copying,
             _ => Phase::Starting,
         }
     }

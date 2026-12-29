@@ -18,18 +18,22 @@
 //! records itself under `HKCU\Software\Valve\Steam\ActiveProcess` instead (`pid` of the client, `ActiveUser` once
 //! an account is signed in), so "ready" is a live `steam.exe` at that pid with a signed-in user. A running client
 //! takes `steam.exe -applaunch <appid>` from a second `steam.exe` the same way.
+//!
+//! The Flatpak and the Snap ([`SteamKind`]) take the same arguments after `flatpak run com.valvesoftware.Steam` and
+//! `snap run steam`, and keep their pid file and pipe in a home folder of their own.
 
 use crate::env::child_path;
 use crate::error::{LaunchError, Result};
 use crate::paths;
-use crate::proc::{ProcFs, steam_pid};
+use crate::proc::{ProcFs, sandboxed_steam_pid, steam_pid};
 use crate::spawn::spawn_outside;
 use crate::strategy::{BoxFuture, LaunchStrategy, STEP_STARTING, StartCtx, Started};
 use grapple_core::Game;
+use grapple_core::steam::SteamKind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The Steam step of the launch card. Not done while a cold Steam boots.
@@ -113,8 +117,12 @@ impl SteamFlags {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SteamSettings {
-    /// The `steam` command (looked up on `PATH` unless it contains a slash).
+    pub kind: SteamKind,
+    /// The `steam` command (looked up on `PATH` unless it contains a slash); for the Flatpak and the Snap the program
+    /// that starts it.
     pub bin: String,
+    /// What comes before Steam's own arguments (`run com.valvesoftware.Steam`).
+    pub bin_args: Vec<String>,
     /// `~/.steam/steam.pid`
     pub pid_file: PathBuf,
     /// `~/.steam/steam.pipe`: the running client keeps it open and reads commands (`-applaunch`) from it.
@@ -146,11 +154,29 @@ fn default_bin() -> String {
 }
 
 impl Default for SteamSettings {
+    /// The Steam the scanner reads (see [`grapple_core::steam::find`]).
     fn default() -> Self {
+        let kind = grapple_core::steam::find().map(|s| s.kind).unwrap_or_default();
+        SteamSettings::of(kind, &paths::home())
+    }
+}
+
+impl SteamSettings {
+    /// This kind of Steam, for the user whose home folder is `home`.
+    pub fn of(kind: SteamKind, home: &Path) -> Self {
+        // untested: the Flatpak and the Snap.
+        let (bin, bin_args): (String, &[&str]) = match kind {
+            SteamKind::Native => (default_bin(), &[]),
+            SteamKind::Flatpak => ("flatpak".into(), &["run", "com.valvesoftware.Steam"]),
+            SteamKind::Snap => ("snap".into(), &["run", "steam"]),
+        };
+        let dot_steam = kind.home(home).join(".steam");
         SteamSettings {
-            bin: default_bin(),
-            pid_file: paths::home().join(".steam").join("steam.pid"),
-            pipe_file: paths::home().join(".steam").join("steam.pipe"),
+            kind,
+            bin,
+            bin_args: bin_args.iter().map(|a| a.to_string()).collect(),
+            pid_file: dot_steam.join("steam.pid"),
+            pipe_file: dot_steam.join("steam.pipe"),
             flags: SteamFlags::default(),
             boot_timeout: Duration::from_secs(90),
             game_timeout: Duration::from_secs(180),
@@ -159,17 +185,72 @@ impl Default for SteamSettings {
     }
 }
 
-impl SteamSettings {
-    pub fn is_running(&self, fs: &ProcFs) -> bool {
-        steam_pid(fs, &self.pid_file).is_some()
+/// The Steam client grapple started itself, by pid and start time: grapple may close that one, never one the player
+/// opened.
+#[derive(Debug, Clone, Default)]
+pub struct OurSteam(Arc<Mutex<Ours>>);
+
+#[derive(Debug, Default)]
+enum Ours {
+    #[default]
+    None,
+    /// Started; which process the client is shows once it is ready (it may update and restart itself first).
+    Starting(Instant),
+    Is(u32, u64),
+}
+
+/// A Steam that is ready only this long after grapple started one is somebody else's.
+const STARTING_LIMIT: Duration = Duration::from_secs(10 * 60);
+
+impl OurSteam {
+    fn set(&self, ours: Ours) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = ours;
     }
 
-    /// Running and ready for commands: the client named by the pid file has its command pipe open.
+    /// Note which process it is, if grapple has just started Steam and it is ready now.
+    pub fn settle(&self, steam: &SteamSettings, fs: &ProcFs) {
+        let mut ours = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Ours::Starting(since) = *ours else { return };
+        if since.elapsed() > STARTING_LIMIT {
+            *ours = Ours::None;
+        } else if steam.is_ready(fs)
+            && let Some(pid) = steam.client_pid(fs)
+            && let Some((_, _, _, starttime)) = fs.stat(pid)
+        {
+            *ours = Ours::Is(pid, starttime);
+        }
+    }
+
+    /// Is the Steam that runs now the one grapple started?
+    pub fn is_running(&self, steam: &SteamSettings, fs: &ProcFs) -> bool {
+        self.settle(steam, fs);
+        let Ours::Is(pid, starttime) = *self.0.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
+        steam.client_pid(fs) == Some(pid) && fs.stat(pid).is_some_and(|s| s.3 == starttime)
+    }
+}
+
+impl SteamSettings {
+    pub fn is_running(&self, fs: &ProcFs) -> bool {
+        self.client_pid(fs).is_some()
+    }
+
+    /// The running Steam client.
+    pub fn client_pid(&self, fs: &ProcFs) -> Option<u32> {
+        match self.kind {
+            SteamKind::Flatpak => sandboxed_steam_pid(fs, &self.pid_file),
+            SteamKind::Native | SteamKind::Snap => steam_pid(fs, &self.pid_file),
+        }
+    }
+
+    /// Running and ready for commands: the client named by the pid file has its command pipe open. The file is
+    /// compared, not its path: the home folder may be a link, and a sandbox has paths of its own.
     #[cfg(not(windows))]
     pub fn is_ready(&self, fs: &ProcFs) -> bool {
-        let Some(pid) = steam_pid(fs, &self.pid_file) else { return false };
+        use std::os::unix::fs::MetadataExt;
+        let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+        let (Some(pid), Some(pipe)) = (self.client_pid(fs), id(&self.pipe_file)) else { return false };
         let Ok(rd) = std::fs::read_dir(fs.root().join(pid.to_string()).join("fd")) else { return false };
-        rd.filter_map(|e| e.ok()).any(|e| std::fs::read_link(e.path()).is_ok_and(|t| t == self.pipe_file))
+        rd.filter_map(|e| e.ok()).any(|e| id(&e.path()) == Some(pipe))
     }
 
     /// Running and ready for commands: `ActiveProcess` names a live `steam.exe` with a signed-in user.
@@ -193,7 +274,15 @@ impl SteamSettings {
 
     fn run(&self, path_var: &str, args: &[String]) -> Result<()> {
         let bin = self.resolve_bin(path_var)?;
-        spawn_outside(&bin.to_string_lossy(), args)
+        spawn_outside(&bin.to_string_lossy(), &[&self.bin_args[..], args].concat())
+    }
+
+    /// Steam does not get on with it by itself: bring up its window, where it says what it is waiting for.
+    pub fn needs_player(&self, path_var: &str) -> LaunchError {
+        if let Err(e) = self.run(path_var, &["steam://open/main".to_string()]) {
+            tracing::warn!("could not open Steam's window: {e}");
+        }
+        LaunchError::Timeout("Steam may want you to sign in, or it may still be updating".into())
     }
 
     /// Hand a `steam://` URL to Steam (e.g. `steam://install/<appid>`), started like every other Steam command.
@@ -210,12 +299,12 @@ impl SteamSettings {
     }
 
     /// Start Steam alone, hidden ("Keep Steam ready"). No-op when it already runs.
-    pub async fn start_ready(&self, fs: &ProcFs, started_by_us: &std::sync::atomic::AtomicBool) -> Result<bool> {
+    pub async fn start_ready(&self, fs: &ProcFs, ours: &OurSteam) -> Result<bool> {
         if self.is_running(fs) {
             return Ok(false);
         }
         self.run(&child_path(), &self.flags.ready_args())?;
-        started_by_us.store(true, Ordering::SeqCst);
+        ours.set(Ours::Starting(Instant::now()));
         Ok(true)
     }
 
@@ -242,12 +331,13 @@ impl SteamStrategy {
     pub fn plan(&self, game: &Game, steam_running: bool) -> crate::plan::LaunchPlan {
         let appid = game.id.store_id();
         let program = self.settings.bin.clone();
+        let args = |own: Vec<String>| [&self.settings.bin_args[..], &own].concat();
         let mut notes = vec![if steam_running {
             "Steam is already running: the request is handed to it".to_string()
         } else {
             format!(
                 "Steam is not running: Grapple first runs `{program} {}` (hidden) and waits until it has {} open",
-                self.settings.flags.ready_args().join(" "),
+                args(self.settings.flags.ready_args()).join(" "),
                 self.settings.pipe_file.display()
             )
         }];
@@ -255,7 +345,7 @@ impl SteamStrategy {
         notes.push("the game is found afterwards by SteamAppId/SteamGameId or the `reaper SteamLaunch AppId=` parent".into());
         crate::plan::LaunchPlan {
             program,
-            args: self.settings.flags.launch_args(appid, false).into_iter().map(crate::plan::PlanArg::Lit).collect(),
+            args: args(self.settings.flags.launch_args(appid, false)).into_iter().map(crate::plan::PlanArg::Lit).collect(),
             env: BTreeMap::new(),
             cwd: None,
             notes,
@@ -281,9 +371,12 @@ impl LaunchStrategy for SteamStrategy {
                 // started by hand a moment ago): just wait for it.
                 if !s.is_running(&ctx.proc) {
                     s.run(&self.path_var, &s.flags.ready_args())?;
-                    ctx.steam_started_by_us.store(true, Ordering::SeqCst);
+                    ctx.our_steam.set(Ours::Starting(Instant::now()));
                 }
-                s.wait_ready(&ctx.proc).await?;
+                if s.wait_ready(&ctx.proc).await.is_err() {
+                    return Err(s.needs_player(&self.path_var));
+                }
+                ctx.our_steam.settle(s, &ctx.proc);
                 ctx.step(STEP_STEAM_READY, true).await;
             }
             // The client takes this over its pipe; the `steam` process we start for it exits at once.
@@ -312,6 +405,47 @@ impl LaunchStrategy for SteamStrategy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_kind_of_steam_has_its_command_and_files() {
+        let home = Path::new("/home/x");
+        let native = SteamSettings::of(SteamKind::Native, home);
+        assert!(native.bin_args.is_empty());
+        assert_eq!(native.pid_file, home.join(".steam/steam.pid"));
+        let flatpak = SteamSettings::of(SteamKind::Flatpak, home);
+        assert_eq!((flatpak.bin.as_str(), flatpak.bin_args.join(" ").as_str()), ("flatpak", "run com.valvesoftware.Steam"));
+        assert_eq!(flatpak.pipe_file, home.join(".var/app/com.valvesoftware.Steam/.steam/steam.pipe"));
+        let snap = SteamSettings::of(SteamKind::Snap, home);
+        assert_eq!((snap.bin.as_str(), snap.bin_args.join(" ").as_str()), ("snap", "run steam"));
+        assert_eq!(snap.pid_file, home.join("snap/steam/common/.steam/steam.pid"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn steam_is_ready_when_the_home_folder_is_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("var-home"), dir.path().join("home"));
+        std::fs::create_dir_all(real.join(".steam")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(real.join(".steam/steam.pid"), "10").unwrap();
+        std::fs::write(real.join(".steam/steam.pipe"), "").unwrap();
+        let fd = dir.path().join("proc/10/fd");
+        std::fs::create_dir_all(&fd).unwrap();
+        std::fs::write(dir.path().join("proc/10/stat"), "10 (steam) S 1 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 77 0 0").unwrap();
+        let s = SteamSettings::of(SteamKind::Native, &link);
+        let fs = ProcFs::at(dir.path().join("proc"));
+        assert!(s.is_running(&fs) && !s.is_ready(&fs), "the pipe is not open yet");
+        std::os::unix::fs::symlink(real.join(".steam/steam.pipe"), fd.join("7")).unwrap();
+        assert!(s.is_ready(&fs));
+
+        // Ours is that very process, not any Steam that comes after it.
+        let ours = OurSteam::default();
+        assert!(!ours.is_running(&s, &fs), "somebody else's");
+        ours.set(Ours::Starting(Instant::now()));
+        assert!(ours.is_running(&s, &fs));
+        std::fs::write(dir.path().join("proc/10/stat"), "10 (steam) S 1 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 99 0 0").unwrap();
+        assert!(!ours.is_running(&s, &fs), "the player opened a new one");
+    }
 
     #[test]
     fn warm_and_cold_commands() {

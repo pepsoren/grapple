@@ -20,6 +20,8 @@ fn env_of(text: &str) -> Vec<(String, String)> {
     text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
+const APPDIR: &str = "/tmp/.mount_grapple-test";
+
 fn assert_clean(env: &[(String, String)], what: &str) {
     let has = |k: &str| env.iter().any(|(x, _)| x == k);
     assert!(env.iter().any(|(k, v)| k == "SESSION_MARKER" && v == "kept"), "{what}: the session environment is passed on");
@@ -29,6 +31,10 @@ fn assert_clean(env: &[(String, String)], what: &str) {
         assert!(k == "GRAPPLE_GAME" || !k.starts_with("GRAPPLE_"), "{what} sees {k}");
     }
     assert!(!has("LATE_SHELL_INTERNAL"), "{what} sees a variable set after start-up");
+    // Grapple running from an AppImage: nothing of its own files, everything else as it was.
+    assert!(!env.iter().any(|(_, v)| v.contains(APPDIR)), "{what} sees the AppImage: {env:?}");
+    assert!(!has("GTK_PATH"), "{what} sees a variable that only named the AppImage");
+    assert!(env.iter().any(|(k, v)| k == "SOME_DISPLAY" && v == ":0"), "{what}: a value with a colon is left alone");
 }
 
 #[tokio::test]
@@ -37,6 +43,10 @@ async fn children_get_the_session_environment_without_grapples_additions() {
     unsafe {
         std::env::set_var("SESSION_MARKER", "kept");
         std::env::set_var("GRAPPLE_PERF", "1"); // a Grapple switch Josh set when starting it
+        std::env::set_var("APPDIR", APPDIR);
+        std::env::set_var("GTK_PATH", format!("{APPDIR}/usr/lib/gtk-3.0"));
+        std::env::set_var("PATH", format!("{APPDIR}/usr/bin:{}", std::env::var("PATH").unwrap()));
+        std::env::set_var("SOME_DISPLAY", ":0");
     }
     grapple_launch::env::capture();
     // SAFETY: as above.

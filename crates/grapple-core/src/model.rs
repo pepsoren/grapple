@@ -102,7 +102,8 @@ pub struct Session {
 /// Per-game totals the UI shows (computed by the store from sessions + store playtime).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlayStats {
-    /// Max(store total, our session total): never the sum (Steam counts our sessions too).
+    /// Max(store total, our session total), never the sum (Steam counts our sessions too); for Epic, Heroic's total
+    /// plus the sessions grapple started (see `Db::stats`).
     pub total_min: u64,
     pub sessions: u64,
     pub longest_min: u64,

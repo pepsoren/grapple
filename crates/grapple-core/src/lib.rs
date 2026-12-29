@@ -8,6 +8,7 @@ pub mod job;
 pub mod model;
 pub mod names;
 pub mod ratelimit;
+pub mod steam;
 pub mod winreg;
 
 pub use db::Db;

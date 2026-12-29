@@ -48,18 +48,22 @@ fn never_inherited(key: &OsStr) -> bool {
 /// Remove what an AppImage of Grapple put into the environment: path-list entries inside `$APPDIR`, and
 /// variables that point into it.
 fn without_appdir(env: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
-    let Some(appdir) = env.iter().find(|(k, _)| k == "APPDIR").map(|(_, v)| v.as_encoded_bytes().to_vec()) else {
+    let Some(mut appdir) = env.iter().find(|(k, _)| k == "APPDIR").map(|(_, v)| v.as_encoded_bytes().to_vec()) else {
         return env;
     };
-    if appdir.len() < 2 {
+    while appdir.last() == Some(&b'/') {
+        appdir.pop();
+    }
+    if appdir.is_empty() {
         return env;
     }
-    let inside = |s: &[u8]| s.starts_with(&appdir);
+    let inside = |s: &[u8]| s.strip_prefix(&appdir[..]).is_some_and(|rest| rest.is_empty() || rest[0] == b'/');
     env.into_iter()
         .filter_map(|(k, v)| {
             let bytes = v.as_encoded_bytes();
-            if !bytes.contains(&b':') {
-                return (!inside(bytes)).then_some((k, v));
+            // Everything else stays exactly as it is: `DISPLAY=:0` is no list of paths.
+            if !bytes.split(|b| *b == b':').any(inside) {
+                return Some((k, v));
             }
             let kept: Vec<&[u8]> = bytes.split(|b| *b == b':').filter(|p| !p.is_empty() && !inside(p)).collect();
             if kept.is_empty() {
@@ -82,7 +86,12 @@ pub fn for_child() -> Vec<(OsString, OsString)> {
             std::env::vars_os().filter(|(k, _)| !own.contains(k)).collect()
         }
     };
-    without_appdir(base.into_iter().filter(|(k, _)| !never_inherited(k)).collect())
+    clean(base)
+}
+
+/// The AppImage's paths go first: finding them takes `APPDIR`, which children never inherit.
+fn clean(base: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+    without_appdir(base).into_iter().filter(|(k, _)| !never_inherited(k)).collect()
 }
 
 /// Look up one variable of the child environment (e.g. its `PATH`).
@@ -116,15 +125,28 @@ mod tests {
     #[test]
     fn appimage_paths_are_scrubbed() {
         let env = vec![
-            kv("APPDIR", "/tmp/.mount_grapple"),
+            kv("DISPLAY", ":0"),
+            kv("LS_COLORS", "di=1::ex=2:"),
+            kv("XDG_DATA_DIRS", "/tmp/.mount_grapple/usr/share::/usr/share"),
+            kv("NEIGHBOUR", "/tmp/.mount_grapple2/x"),
+            kv("APPDIR", "/tmp/.mount_grapple/"),
             kv("PATH", "/tmp/.mount_grapple/usr/bin:/usr/bin:/bin"),
             kv("LD_LIBRARY_PATH", "/tmp/.mount_grapple/usr/lib"),
             kv("GDK_PIXBUF_MODULE_FILE", "/tmp/.mount_grapple/usr/lib/loaders.cache"),
             kv("HOME", "/home/j"),
         ];
-        let out = without_appdir(env);
-        assert!(out.contains(&kv("PATH", "/usr/bin:/bin")));
-        assert!(out.contains(&kv("HOME", "/home/j")));
-        assert!(!out.iter().any(|(k, _)| k == "LD_LIBRARY_PATH" || k == "GDK_PIXBUF_MODULE_FILE"));
+        let mut out = clean(env);
+        out.sort();
+        assert_eq!(
+            out,
+            [
+                kv("DISPLAY", ":0"),
+                kv("HOME", "/home/j"),
+                kv("LS_COLORS", "di=1::ex=2:"),
+                kv("NEIGHBOUR", "/tmp/.mount_grapple2/x"),
+                kv("PATH", "/usr/bin:/bin"),
+                kv("XDG_DATA_DIRS", "/usr/share"),
+            ]
+        );
     }
 }

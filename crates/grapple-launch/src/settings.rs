@@ -4,6 +4,7 @@ use crate::paths;
 use crate::proc::ProcFs;
 use crate::steam::SteamSettings;
 use grapple_core::GameId;
+use grapple_core::steam::SteamKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -74,6 +75,9 @@ pub struct LaunchSettings {
 
     /// Manual games. The store (`Game`) does not carry launch details, so the app keeps them and passes them here.
     pub manual: HashMap<GameId, ManualEntry>,
+    /// Where grapple keeps the prefixes of Windows games that have none of their own
+    /// (`$XDG_DATA_HOME/grapple/prefixes/<store id>`).
+    pub prefix_dir: PathBuf,
     /// Proton used by Windows programs without their own `proton` (default: Heroic's configured default).
     pub default_proton: Option<PathBuf>,
 
@@ -92,6 +96,11 @@ pub struct LaunchSettings {
 impl Default for LaunchSettings {
     fn default() -> Self {
         let heroic_dir = paths::config_home().join("heroic");
+        // The Flatpak's and the Snap's own `.steam/steam` link means nothing outside their sandbox.
+        let steam_client_path = match grapple_core::steam::find() {
+            Some(s) if s.kind != SteamKind::Native => s.root,
+            _ => paths::home().join(".steam").join("steam"),
+        };
         LaunchSettings {
             steam: SteamSettings::default(),
             keep_steam_ready: false,
@@ -100,7 +109,7 @@ impl Default for LaunchSettings {
             legendary_dir: heroic_dir.join("legendaryConfig").join("legendary"),
             egl_dir: grapple_core::egl::default_dir(),
             heroic_dir,
-            steam_client_path: paths::home().join(".steam").join("steam"),
+            steam_client_path,
             umu_run: None,
             umu_dir: crate::umu::default_dir(),
             runtime_updates: true,
@@ -112,6 +121,7 @@ impl Default for LaunchSettings {
             eos_overlay_games: HashSet::new(),
             eos_overlay_dir: None,
             manual: HashMap::new(),
+            prefix_dir: paths::data_home().join("grapple").join("prefixes"),
             default_proton: None,
             grapple_link: None,
             grapple_args: HashMap::new(),
