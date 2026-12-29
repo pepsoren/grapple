@@ -34,6 +34,7 @@ export default function App() {
   const query = useUi((s) => s.paletteQuery)
   const toastMsg = useUi((s) => s.toast)
   const phase = useSession((s) => s.phase)
+  const starting = useSession((s) => s.phase === 'launching' && !s.away)
   const compact = useSession((s) => s.compact)
   const shelf = useShelf()
   useEffect(startPadNav, [])
@@ -78,7 +79,7 @@ export default function App() {
         return
       }
       if (ui.route !== 'home') return
-      if (phase === 'launching') return
+      if (starting) return
       if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
         e.preventDefault()
         if (!shelf.length) return
@@ -91,7 +92,8 @@ export default function App() {
         }
       } else if (e.key === 'Enter') {
         const g = gameById(sel)
-        if (!g) return
+        // Nothing installed: Home is empty, and what is selected cannot be seen.
+        if (!g || (!shelf.length && !ui.drawer)) return
         e.preventDefault()
         playOrInstall(g)
       } else if (e.key === 'Tab') {
@@ -107,7 +109,7 @@ export default function App() {
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [compact, phase, shelf, sel])
+  }, [compact, starting, shelf, sel])
 
   // Typing on the Collection page goes to its own search, so only open the palette from Home.
   useEffect(() => {

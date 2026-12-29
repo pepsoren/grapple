@@ -21,9 +21,11 @@ interface SessionState {
   compact: boolean
   /** True when grapple hid itself for the session ("When a game starts: Hide grapple"). */
   hid: boolean
+  /** The "starting" card was put away with its X: a small pill is left. */
+  away: boolean
 }
 
-const idle: SessionState = { phase: 'idle', game: null, steps: [], startedAt: null, message: null, compact: false, hid: false }
+const idle: SessionState = { phase: 'idle', game: null, steps: [], startedAt: null, message: null, compact: false, hid: false, away: false }
 export const sessionStore = createStore<SessionState>(idle)
 export const useSession = <S>(select: (s: SessionState) => S) => useStore(sessionStore, select)
 
@@ -84,9 +86,15 @@ export function dismissFailure() {
   void showRunning()
 }
 
+/** Put the "starting" card away, or bring it back. */
+export const putAway = (away: boolean) => sessionStore.set({ away })
+
 export function play(id: GameId) {
   const s = sessionStore.get()
-  if (s.phase === 'launching') return
+  if (s.phase === 'launching') {
+    if (s.away) toast(`${gameById(s.game)?.name ?? 'A game'} is still starting`)
+    return
+  }
   if (s.phase === 'playing') {
     const name = gameById(s.game)?.name ?? 'your game'
     toast(s.game === id ? `${name} is already running` : `Close ${name} first`)

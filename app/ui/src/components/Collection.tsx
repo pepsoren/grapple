@@ -79,7 +79,7 @@ function Group({ id, title, list, sel, onPick }: { id: string; title: string; li
 function Mini({ g, onPick }: { g: Game; onPick: (id: string) => void }) {
   return (
     <div className="mini" {...asButton(() => onPick(g.id))} onContextMenu={(e) => openGameMenu(e, g.id)}>
-      <div className="c"><Cover g={g} lazy /></div>
+      <div className="c"><Cover g={g} lazy none="plain" /></div>
       <div className="t">{g.name}</div>
       <div className="sub">{hoursShort(g.playtime_min) || 'New'}</div>
     </div>

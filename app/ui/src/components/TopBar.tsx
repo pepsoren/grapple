@@ -69,8 +69,8 @@ export function FriendsJoin() {
   const route = useUi((s) => s.route)
   const nearTop = useUi((s) => s.nearTop)
   const onHome = useSettings((s) => s.friends_on_home)
-  // "Playing …" with its Stop sits in the same place.
-  const playing = useSession((s) => s.phase === 'playing')
+  // "Playing …" with its Stop, and "Starting …", sit in the same place.
+  const playing = useSession((s) => s.phase === 'playing' || (s.phase === 'launching' && s.away))
   const g = t.signedIn && onHome ? tether.playingGroups(t)[0] : undefined
   if (!g) return null
   const mins = Math.max(1, Math.round((Date.now() / 1000 - g.since) / 60))

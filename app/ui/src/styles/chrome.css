@@ -353,6 +353,9 @@ kbd {
   position: absolute;
   top: 12px;
   right: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
 }
 .addgame .t {
   font-size: 18px;
@@ -403,6 +406,14 @@ kbd {
 }
 .addgame .pick input {
   flex: 1;
+}
+.addgame .pick .btn {
+  width: auto;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--radius-control);
+  font-size: 13px;
+  white-space: nowrap;
 }
 .addgame .err,
 .signin .err {

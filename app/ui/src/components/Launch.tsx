@@ -2,19 +2,41 @@ import { useEffect, useState } from 'react'
 import { clock } from '../lib/format'
 import { api } from '../lib/ipc'
 import { useGames } from '../lib/games'
-import { dismissFailure, expand, stop, useSession } from '../lib/session'
+import { dismissFailure, expand, putAway, stop, useSession } from '../lib/session'
 import { useSettings } from '../lib/settings'
 import { useTether } from '../tether'
 import { Cover, backdrop } from './Art'
+import { CloseIcon } from './Icons'
+import { topLayer } from '../lib/keys'
 
-/** Steps while the game starts (from the launcher's events), or the reason it failed. */
+/** Steps while the game starts (from the launcher's events), or the reason it failed. The X (or Escape) leaves a pill. */
 export function LaunchCard() {
   const phase = useSession((s) => s.phase)
   const id = useSession((s) => s.game)
   const steps = useSession((s) => s.steps)
   const message = useSession((s) => s.message)
   const g = useGames((s) => s.all.find((x) => x.id === id))
+  // The small window has no room for the pill.
+  const canHide = useSession((s) => s.phase === 'launching' && !s.compact)
+  const away = useSession((s) => s.away) && canHide
+  useEffect(() => {
+    if (!canHide || away) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || !topLayer()?.matches('.launch')) return
+      e.preventDefault()
+      putAway(true)
+    }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [canHide, away])
   if (!g || (phase !== 'launching' && phase !== 'failed')) return null
+  if (away) {
+    return (
+      <button className="nowplaying glass starting" title="Show" onClick={() => putAway(false)}>
+        <i /><span>Starting <b>{g.name}</b></span>
+      </button>
+    )
+  }
   const bd = backdrop(g)
   const shown = steps.length ? steps : [{ label: 'Getting ready', done: false }]
   const done = shown.filter((s) => s.done).length
@@ -22,6 +44,7 @@ export function LaunchCard() {
   return (
     <div className="launch">
       <div className={`lcard${phase === 'failed' ? ' failed' : ''}`}>
+        {canHide && <button className="hide" title="Hide" aria-label="Hide" onClick={() => putAway(true)}><CloseIcon size={14} /></button>}
         <div className="art" style={bd.url ? { backgroundImage: `url("${bd.url}")` } : undefined} />
         <div className="in">
           <div className="name">{g.name}</div>

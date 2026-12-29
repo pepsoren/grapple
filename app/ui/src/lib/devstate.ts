@@ -29,7 +29,7 @@ export function applyDevState() {
     const gm = new URLSearchParams(location.search).get('gamemenu')
     if (gm) uiStore.set({ gameMenu: { id: gm, x: 600, y: 300 } })
     if (state === 'install') { const g = gameById(id); if (g) void import('./downloads').then((m) => m.installGame(g)) }
-    if (state === 'launching') { select(id); sessionStore.set({ phase: 'launching', game: id }); handleLaunchEvent({ kind: 'step', label: 'Fetching game from Steam', done: true }); handleLaunchEvent({ kind: 'step', label: 'Game files ready', done: false }) }
+    if (state === 'launching' || state === 'launching-away') { select(id); sessionStore.set({ phase: 'launching', game: id }); handleLaunchEvent({ kind: 'step', label: 'Fetching game from Steam', done: true }); handleLaunchEvent({ kind: 'step', label: 'Game files ready', done: false }); if (state === 'launching-away') sessionStore.set({ away: true }) }
     if (state === 'playing') { select(id); sessionStore.set({ phase: 'playing', game: id, startedAt: Math.floor(Date.now() / 1000) - 3723, compact: new URLSearchParams(location.search).has('compact') }) }
   }, 50)
 }

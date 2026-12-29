@@ -7,6 +7,14 @@ import type { Game, GameId, GameSettings, LaunchEvent, PadButton, PadInfo, PadSt
 
 type Handler = (p: unknown) => void
 const handlers = new Map<string, Set<Handler>>()
+/** `?games=none`: nothing installed. `?games=plain`: some games have no cover. */
+function devGames(): Game[] {
+  const q = new URLSearchParams(location.search).get('games')
+  if (q === 'none') return games.map((g) => ({ ...g, installed: false }))
+  if (q === 'plain') return games.map((g, i) => (i % 3 ? g : { ...g, art: { ...g.art, cover: false } }))
+  return games
+}
+
 export function listen(event: string, cb: Handler): () => void {
   if (!handlers.has(event)) handlers.set(event, new Set())
   handlers.get(event)!.add(cb)
@@ -112,7 +120,7 @@ export async function invoke(cmd: string, args: Record<string, unknown> = {}): P
     return m.downloadsInvoke(cmd, args, (id) => games.find((g) => g.id === id)?.name ?? id)
   }
   switch (cmd) {
-    case 'list_games': return games.map((g) => ({ ...g, favourite: favs.has(g.id), hidden: hides(g) }))
+    case 'list_games': return devGames().map((g) => ({ ...g, favourite: favs.has(g.id), hidden: hides(g) }))
     case 'game_stats': return stats(args.id as GameId)
     case 'library_stats': {
       const inst = games.filter((g) => g.installed)

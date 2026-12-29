@@ -1,9 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ago, hm, hoursLong, storeLabel } from '../lib/format'
-import { byRecent, select, useGames } from '../lib/games'
+import { byRecent, gamesStore, refreshGames, select, useGames } from '../lib/games'
+import { api } from '../lib/ipc'
 import { asButton } from '../lib/keys'
 import { play } from '../lib/session'
-import { openAddGame, openGameMenu, setDrawer, uiStore } from '../lib/ui'
+import { openAddGame, openGameMenu, setDrawer, toast, uiStore } from '../lib/ui'
 import type { Game } from '../lib/types'
 import { tether, useTether } from '../tether'
 import { Avatar } from './Avatar'
@@ -84,20 +85,44 @@ function Bars({ days, h }: { days: number[] | undefined; h: number }) {
 }
 export { Bars }
 
-function Hero({ game }: { game: Game | undefined }) {
-  const stats = useGames((s) => (game ? s.stats[game.id] : undefined))
-  const showFriends = useSettings((s) => s.friends_on_home)
-  const note = useTether((s) => (game && s.signedIn ? s.notes[game.id] : undefined))
-  if (!game) {
-    return (
-      <section className="hero">
-        <div className="empty-hero">
-          <b style={{ fontSize: 20, color: 'var(--text-strong)' }}>No installed games yet</b>
-          grapple is looking through Steam and Epic. Your whole list is in Collection.
-        </div>
-      </section>
-    )
+/** Nothing is installed: what to do about it. */
+function NoGames() {
+  // The first look through the stores can still be going on.
+  const [looking, setLooking] = useState(true)
+  useEffect(() => {
+    let gone = false
+    const ask = () => void api.libraryInfo().then((i) => { if (!gone) setLooking(i.last_scan === null) }, () => { if (!gone) setLooking(false) })
+    ask()
+    const t = setInterval(ask, 1000)
+    const stop = setTimeout(() => { clearInterval(t); if (!gone) setLooking(false) }, 15_000)
+    return () => { gone = true; clearInterval(t); clearTimeout(stop) }
+  }, [])
+  const [again, setAgain] = useState(false)
+  const look = () => {
+    setAgain(true)
+    api.rescan().then(refreshGames).then(
+      () => { if (!gamesStore.get().games.some((g) => g.installed)) toast('No games found') },
+      (e) => toast(String(e)),
+    ).finally(() => setAgain(false))
   }
+  return (
+    <div className="no-games">
+      <b>{looking ? 'Looking for your games' : 'No games yet'}</b>
+      {!looking && <>
+        <span>Install one with Steam or Epic, or add any game you have.</span>
+        <div>
+          <button className="btn play" onClick={openAddGame}>Add a game</button>
+          <button className="btn again" disabled={again} onClick={look}>{again ? 'Looking…' : 'Look again'}</button>
+        </div>
+      </>}
+    </div>
+  )
+}
+
+function Hero({ game }: { game: Game }) {
+  const stats = useGames((s) => s.stats[game.id])
+  const showFriends = useSettings((s) => s.friends_on_home)
+  const note = useTether((s) => (s.signedIn ? s.notes[game.id] : undefined))
   const logo = url(game, 'logo')
   const total = stats?.total_min ?? game.playtime_min
   const avg = stats && stats.sessions ? Math.round(stats.total_min / stats.sessions) : 0
@@ -162,7 +187,7 @@ function Shelf({ shelf, sel }: { shelf: Game[]; sel: string | null }) {
           const live = friends.signedIn && showFriends ? tether.friendsIn(friends, g.id) : []
           return (
             <button key={g.id} data-game={g.id} aria-label={g.name} aria-current={g.id === sel} className={`tile${g.id === sel ? ' on' : ''}`} onClick={() => select(g.id)} onContextMenu={(e) => openGameMenu(e, g.id)} title={g.name}>
-              <Cover g={g} />
+              <Cover g={g} name={g.name} />
               {g.store !== 'steam' && <span className="src">{storeLabel(g).toUpperCase()}</span>}
               {live.length > 0 && <span className="live">{live.map((f) => <Avatar key={f.id} f={f} />)}</span>}
             </button>
@@ -211,7 +236,7 @@ function Library({ games, sel }: { games: Game[]; sel: string | null }) {
             })}
           >
             <div className="cv">
-              <Cover g={g} lazy />
+              <Cover g={g} lazy none="plain" />
               {g.store !== 'steam' && <span className="src">{storeLabel(g).toUpperCase()}</span>}
               <div className="ov">
                 {/* For the mouse: with the keyboard, Enter on the selected card plays it. */}
@@ -256,6 +281,7 @@ export function Home({ scroller }: { scroller: React.RefObject<HTMLDivElement | 
   const shelf = useShelf()
   const sel = useGames((s) => s.selected)
   const game = useGames((s) => s.games.find((g) => g.id === s.selected)) ?? installed[0]
+  const loaded = useGames((s) => s.loaded)
   const raf = useRef(0)
   // The page starts at the top, wherever it was left.
   useLayoutEffect(() => uiStore.set({ scrolled: false, onLibrary: false, nearTop: true }), [])
@@ -267,6 +293,8 @@ export function Home({ scroller }: { scroller: React.RefObject<HTMLDivElement | 
       uiStore.set({ scrolled: y >= 40, onLibrary: y >= 380, nearTop: y <= 300 })
     })
   }
+  if (!loaded) return <div className="app" ref={scroller} />
+  if (!installed.length || !game) return <div className="app" ref={scroller}><NoGames /></div>
   return (
     <div className="app" ref={scroller} onScroll={onScroll}>
       <Hero game={game} />

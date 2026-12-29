@@ -295,6 +295,10 @@ input {
   font-weight: 600;
   box-shadow: var(--shadow-toast);
 }
+/* Above the "Starting" and "Playing" pills, which are there to be clicked. */
+.nowplaying ~ .toast {
+  bottom: 76px;
+}
 .tog:disabled {
   opacity: 0.4;
   cursor: default;
