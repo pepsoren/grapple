@@ -371,8 +371,9 @@ impl TetherService {
     }
 
     /// The library, for mapping friends' games to games you have (and what Play on an invite means here).
-    pub fn set_library(&self, games: &[grapple_core::Game]) {
-        let _ = self.tx.send(Cmd::Library(games.iter().map(LibraryEntry::of).collect(), games.iter().map(LibGame::of).collect()));
+    /// `offered`: games grapple could install that are not in the library yet; an invite to one can be played.
+    pub fn set_library(&self, games: &[grapple_core::Game], offered: &[grapple_core::Game]) {
+        let _ = self.tx.send(Cmd::Library(games.iter().map(LibraryEntry::of).collect(), games.iter().chain(offered).map(LibGame::of).collect()));
     }
 
     // ---- invites (the REST calls run here, outside the actor; their answers go back to it)
@@ -399,18 +400,7 @@ impl TetherService {
     /// uploaded first (`icon:<sha256>`, as for "now playing"); without one the card draws a plain tile.
     pub async fn send_invites(&self, game_id: &str, name: &str, art: ArtSource, friends: &[String]) -> Result<Vec<SendResult>, String> {
         let t = self.client().await?;
-        let image = match art {
-            ArtSource::Steam(app) => Some(format!("steam:{app}")),
-            ArtSource::Files(files) => {
-                let (db, dir, id) = (self.db.clone(), self.icon_dir.clone(), grapple_core::GameId(game_id.to_string()));
-                let png = tokio::task::spawn_blocking(move || prepare_icon(&db, &id, &files, &dir)).await.ok().flatten();
-                match png {
-                    Some(png) => t.api().ensure_icon(&png).await.ok().map(|sha| format!("icon:{sha}")),
-                    None => None,
-                }
-            }
-        };
-        let game = InviteGame::new(game_id, name, image.as_deref()).map_err(|e| e.to_string())?;
+        let game = self.invite_game(&t, game_id, name, art).await.map_err(|e| e.to_string())?;
         let names: HashMap<String, String> = self.snapshot().friends.into_iter().map(|f| (f.id, f.name)).collect();
         let mut out = Vec::with_capacity(friends.len());
         let mut stop: Option<String> = None;
@@ -419,7 +409,7 @@ impl TetherService {
                 out.push(SendResult { friend: friend.clone(), ok: false, error: Some(why.clone()) });
                 continue;
             }
-            match t.api().send_invite(friend, &game, Some(grapple_tether::INVITE_EXPIRES_DEFAULT_SECS)).await {
+            match t.api().send_invite(friend, &game, Some(grapple_tether::INVITE_EXPIRES_DEFAULT_SECS), None).await {
                 Ok(invite) => {
                     let _ = self.tx.send(Cmd::Upsert(invite));
                     out.push(SendResult { friend: friend.clone(), ok: true, error: None });
@@ -441,6 +431,45 @@ impl TetherService {
             }
         }
         Ok(out)
+    }
+
+    /// The game as an invite carries it, its picture uploaded.
+    async fn invite_game(&self, t: &Tether, game_id: &str, name: &str, art: ArtSource) -> grapple_tether::Result<InviteGame> {
+        let image = match art {
+            ArtSource::Steam(app) => Some(format!("steam:{app}")),
+            ArtSource::Files(files) => {
+                let (db, dir, id) = (self.db.clone(), self.icon_dir.clone(), grapple_core::GameId(game_id.to_string()));
+                let png = tokio::task::spawn_blocking(move || prepare_icon(&db, &id, &files, &dir)).await.ok().flatten();
+                match png {
+                    Some(png) => t.api().ensure_icon(&png).await.ok().map(|sha| format!("icon:{sha}")),
+                    None => None,
+                }
+            }
+        };
+        InviteGame::new(&crate::invites::wire_id(game_id), name, image.as_deref())
+    }
+
+    /// The player picked a friend in one of grapple's own games: one invite, with what the friend's game needs to
+    /// join. The error is a word the game shows in its own language.
+    pub async fn invite_from_game(&self, game: &grapple_core::Game, friend: &str, join: &InviteJoin) -> Result<(), &'static str> {
+        let word = |e: Error| match e {
+            Error::NotSignedIn | Error::SignedOut => "signed_out",
+            Error::NeedsConsent => {
+                let _ = self.tx.send(Cmd::NeedsConsent);
+                "not_allowed"
+            }
+            Error::CannotInvite | Error::UnknownUser => "cannot_invite",
+            Error::RateLimited { .. } => "too_many",
+            e => {
+                tracing::info!("tether: an invite from {} was not sent: {e}", game.name);
+                "failed"
+            }
+        };
+        let t = self.client().await.map_err(|_| "signed_out")?;
+        let g = self.invite_game(&t, &game.id.0, &game.name, crate::nowplaying::art_source(game)).await.map_err(word)?;
+        let sent = t.api().send_invite(friend, &g, Some(grapple_tether::INVITE_EXPIRES_DEFAULT_SECS), Some(join)).await.map_err(word)?;
+        let _ = self.tx.send(Cmd::Upsert(sent));
+        Ok(())
     }
 
     pub async fn cancel_invite(&self, id: &str) -> Result<(), String> {
@@ -1840,7 +1869,7 @@ mod tests {
             game(Store::Steam, "730", "Counter-Strike 2", None),
             game(Store::Epic, "Sugar", "Rocket League", Some(icon.clone())),
         ];
-        svc.set_library(&library);
+        svc.set_library(&library, &[]);
         // a game started before the sign-in is sent as soon as the connection is up
         let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 - 120;
         svc.set_playing(Some(Playing { game: GameId("steam:730".into()), name: "Counter-Strike 2".into(), started_at: started, art: ArtSource::Steam(730) }));

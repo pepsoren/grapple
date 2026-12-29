@@ -192,7 +192,14 @@ pub async fn check_update(state: St<'_>, game: String) -> Res<serde_json::Value>
     state.backend.check_update(&game).await.map_err(err)
 }
 
-/// Epic: deletes the game's folder and its legendary entry (the UI asks first). Steam: Steam's uninstall.
+/// Grapple's own games: `[{id, name, installed, build, size_bytes, link}]`. `link` is what a running one says (also
+/// sent as `game-link`): `{game, connected, ready, text, joinable}`.
+#[tauri::command]
+pub fn grapple_games(state: St<'_>) -> Res<serde_json::Value> {
+    serde_json::to_value(state.backend.grapple_games()).map_err(err)
+}
+
+/// Epic: deletes the game's folder and its legendary entry (the UI asks first). Grapple's own: its builds. Steam: Steam's uninstall.
 #[tauri::command]
 pub async fn uninstall_game(state: St<'_>, game: String) -> Res<()> {
     state.backend.download_action("uninstall", &game).await.map_err(err)

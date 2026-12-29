@@ -68,6 +68,22 @@ impl From<grapple_launch::LaunchError> for Error {
     }
 }
 
+impl From<grapple_games::Error> for Error {
+    fn from(e: grapple_games::Error) -> Error {
+        use grapple_games::Error as G;
+        match e {
+            G::NoSpace(d) => Error::NoSpace(d),
+            G::File { path, source } => Error::File { path, source },
+            G::Network(m) => Error::Network(m),
+            G::Damaged => Error::Damaged,
+            other => {
+                tracing::info!("downloads: {other}");
+                Error::Invalid(other.short())
+            }
+        }
+    }
+}
+
 impl From<reqwest::Error> for Error {
     fn from(e: reqwest::Error) -> Error {
         // Never keep the URL: chunk URLs are harmless, but signed manifest URLs carry query tokens.

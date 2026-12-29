@@ -7,7 +7,8 @@
 //! even when Grapple starts hidden at login.
 
 use super::*;
-use crate::invites::{InvitesSnapshot, LibGame, PlayAction, PlayOutcome, SendResult, decide};
+use crate::games::{Games, OwnGameDto, invite_library, is_own};
+use crate::invites::{InvitesSnapshot, PlayAction, PlayOutcome, SendResult, decide};
 use crate::manual_games::{self, Detected, ManualGame};
 use crate::nowplaying::{Playing, art_source, choose_playing};
 use crate::tether_svc::{Deps, PlayRequest, TetherService};
@@ -124,6 +125,8 @@ pub struct Backend {
     names: Arc<std::sync::RwLock<HashMap<String, String>>>,
     tether: TetherService,
     downloads: Option<grapple_download::Downloads>,
+    /// Grapple's own games (they need the downloads service).
+    games: Option<Games>,
 }
 
 impl Backend {
@@ -171,7 +174,6 @@ impl Backend {
                 })
             })
         };
-        tether.set_library(&cached);
         tether.start();
 
         let art = Arc::new(ArtIndex::with_custom(grapple_launch::paths::data_home().join("grapple").join("art")));
@@ -179,7 +181,14 @@ impl Backend {
         let (tx, mut rx) = mpsc::channel::<LaunchEvent>(64);
         let names = Arc::new(std::sync::RwLock::new(cached.iter().map(|g| (g.id.0.clone(), g.name.clone())).collect()));
         let downloads = crate::downloads::init(app, launcher.clone());
-        let me = Backend { app: app.clone(), db, launcher, events: tx.clone(), art_v: Arc::new(std::sync::RwLock::new(art_v)), art, names, tether, downloads };
+        let games = downloads.clone().map(|d| {
+            let emit_to = app.clone();
+            Games::new(db.clone(), d, launcher.clone(), tether.clone(), tx.clone(), move |s| {
+                let _ = emit_to.emit("game-link", s);
+            })
+        });
+        let me = Backend { app: app.clone(), db, launcher, events: tx.clone(), art_v: Arc::new(std::sync::RwLock::new(art_v)), art, names, tether, downloads, games };
+        me.tether.set_library(&cached, &me.offered(&cached));
 
         // Every LaunchEvent from the launcher (and from its /proc watcher) goes to the UI as `launch-event`,
         // and drives "now playing" in tether.
@@ -255,6 +264,11 @@ impl Backend {
     /// Scanned games (the Db cache) plus the manual ones.
     fn all_games(&self) -> Result<Vec<Game>> {
         Ok(manual_games::merge(self.db.games()?, &manual_games::load(&self.db)))
+    }
+
+    /// Grapple's own games that are not in the library yet.
+    fn offered(&self, library: &[Game]) -> Vec<Game> {
+        self.games.as_ref().map(|g| g.offered(library)).unwrap_or_default()
     }
 
     /// Recompute the launcher's manual entries and per-game switches from the Db.
@@ -351,6 +365,10 @@ impl Backend {
         })
         .await??;
         let _ = self.app.emit("launch-started", serde_json::json!({ "game": id }));
+        if let Some(games) = self.games.clone().filter(|_| is_own(&id)) {
+            tauri::async_runtime::spawn(async move { games.play(&game).await });
+            return Ok(());
+        }
         // Launcher::launch reports progress through `events` and sends the Failed event itself on error.
         tauri::async_runtime::spawn(async move {
             if let Err(e) = me.launcher.launch(&game, me.events.clone()).await {
@@ -380,12 +398,15 @@ impl Backend {
             for w in &res.warnings {
                 tracing::info!("scan: {w}");
             }
-            *me.art_v.write().unwrap() = me.art.update(&res.games);
             me.db.replace_games(&res.games)?;
+            if let Some(g) = &me.games {
+                g.sync_library()?;
+            }
             let all = me.all_games()?;
+            *me.art_v.write().unwrap() = me.art.update(&all);
             *me.names.write().unwrap() = all.iter().map(|g| (g.id.0.clone(), g.name.clone())).collect();
             me.launcher.set_known_games(&all);
-            me.tether.set_library(&all);
+            me.tether.set_library(&all, &me.offered(&all));
             me.sync_launch_settings(&all);
             let _ = me.db.set_setting(LAST_SCAN_KEY, &now_secs());
             Ok(())
@@ -555,6 +576,13 @@ impl Backend {
 
     pub async fn download_action(&self, what: &str, id: &str) -> Result<()> {
         let dl = self.dl()?;
+        if let Some(games) = self.games.as_ref().filter(|_| is_own(id)) {
+            match what {
+                "cancel" => games.forget_join(id),
+                "uninstall" if games.is_running(id) => return Err(anyhow!("Close the game first")),
+                _ => {}
+            }
+        }
         let r = match what {
             "pause" => dl.pause(id).await,
             "resume" => dl.resume(id).await,
@@ -565,6 +593,26 @@ impl Backend {
             _ => return Err(anyhow!("unknown action")),
         };
         r.map_err(|e| anyhow!(e.short()))
+    }
+
+    /// Grapple installed a game (called by the downloads service). One that was installed for an invite starts, and
+    /// joins.
+    pub async fn installed(&self, id: &str) {
+        let Some(games) = self.games.as_ref().filter(|_| is_own(id)) else { return };
+        if let Err(e) = games.sync_library() {
+            tracing::warn!("{id} is installed, but not in the library: {e}");
+        }
+        self.library_changed();
+        if games.has_join(id)
+            && let Err(e) = self.launch(id).await
+        {
+            tracing::warn!("{id}: {e}");
+        }
+    }
+
+    /// Grapple's own games: what is offered, what is installed, and what a running one says.
+    pub fn grapple_games(&self) -> Vec<OwnGameDto> {
+        self.games.as_ref().map(Games::list).unwrap_or_default()
     }
 
     /// "Check for update": `"upToDate" | "available" | "queued" | "downloading"`.
@@ -626,7 +674,7 @@ impl Backend {
         let mut list = manual_games::load_list(&self.db);
         manual_games::add(&mut list.games, m);
         manual_games::save_list(&self.db, &list)?;
-        self.manual_changed();
+        self.library_changed();
         Ok(id)
     }
 
@@ -639,15 +687,16 @@ impl Backend {
         let gid = GameId(id.to_string());
         let _ = self.db.remove_game(&gid);
         let _ = self.db.set_favourite(&gid, false);
-        self.manual_changed();
+        self.library_changed();
         Ok(())
     }
 
-    fn manual_changed(&self) {
+    /// The library changed without a scan.
+    fn library_changed(&self) {
         if let Ok(games) = self.all_games() {
             *self.names.write().unwrap() = games.iter().map(|g| (g.id.0.clone(), g.name.clone())).collect();
             self.launcher.set_known_games(&games);
-            self.tether.set_library(&games);
+            self.tether.set_library(&games, &self.offered(&games));
             self.sync_launch_settings(&games);
         }
         let _ = self.app.emit("games-changed", ());
@@ -856,9 +905,19 @@ impl Backend {
     /// What Play means here (`crate::invites::decide`, from the library as it is now). An installed game is
     /// launched through the normal launch path; everything else is for the UI to open.
     async fn act_on_invite(&self, game_id: &str, name: &str, join: Option<String>) -> PlayOutcome {
-        let library: Vec<LibGame> = self.all_games().unwrap_or_default().iter().map(LibGame::of).collect();
-        let action = decide(game_id, name, &library);
+        let all = self.all_games().unwrap_or_default();
+        let action = decide(game_id, name, &invite_library(&all, &self.offered(&all)));
         let mut error = None;
+        if let Some(games) = self.games.as_ref().filter(|_| action.library_game().is_some_and(is_own)) {
+            // The code goes to the game itself, not to the clipboard.
+            let start = games.on_invite(&action, name, join.as_deref()).await;
+            if let (Ok(true), Some(game)) = (&start, action.library_game())
+                && let Err(e) = self.launch(game).await
+            {
+                error = Some(e.to_string());
+            }
+            return PlayOutcome { error: error.or(start.err()), action, name: name.to_string(), join: None };
+        }
         if let PlayAction::Launch { game } = &action
             && let Err(e) = self.launch(game).await
         {

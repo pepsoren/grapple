@@ -25,6 +25,6 @@ pub mod steam_watch;
 pub mod testkit;
 
 pub use error::{Error, Result};
-pub use service::{Config, Downloads, GameInfo, Host};
+pub use service::{BeforeStart, Config, Downloads, GameInfo, GrappleGame, Host};
 pub mod types;
 pub use types::*;

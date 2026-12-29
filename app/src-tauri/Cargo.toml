@@ -18,6 +18,7 @@ grapple-launch = { workspace = true, optional = true }
 grapple-tether = { workspace = true, optional = true }
 grapple-store = { workspace = true, optional = true }
 grapple-download = { workspace = true, optional = true }
+grapple-games = { workspace = true, optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
@@ -68,7 +69,7 @@ tauri-winrt-notification = "0.7"
 # `--no-default-features --features mock`. If both are on, `real` wins.
 default = ["real"]
 mock = []
-real = ["dep:grapple-scan", "dep:grapple-launch", "dep:grapple-download", "dep:grapple-tether", "dep:grapple-store", "dep:futures-util", "dep:tauri-plugin-dialog", "dep:image", "dep:sha2", "dep:uuid", "dep:gilrs"]
+real = ["dep:grapple-scan", "dep:grapple-launch", "dep:grapple-download", "dep:grapple-games", "dep:grapple-tether", "dep:grapple-store", "dep:futures-util", "dep:tauri-plugin-dialog", "dep:image", "dep:sha2", "dep:uuid", "dep:gilrs"]
 # Set by `tauri build`; needed for `cargo build --release` to embed ui/dist instead of loading devUrl.
 custom-protocol = ["tauri/custom-protocol"]
 # Test hooks for examples/store_probe.rs only (never in a grapple build).
@@ -82,6 +83,11 @@ required-features = ["store-probe", "real"]
 # The opt-in dev:lite test stands in for the browser with plain HTTP calls.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form"] }
 tokio = { workspace = true, features = ["test-util", "macros"] }
+# Grapple's own games end to end: grapple-tether's fake tether, and a small server for made-up builds.
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+getrandom = "0.3"
+tempfile = "3"
 
 # examples/store_probe.rs reads values back from the store window's pages.
 [target.'cfg(target_os = "linux")'.dev-dependencies]

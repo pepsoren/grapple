@@ -242,11 +242,13 @@ impl Api {
 
     /// Invite a friend to a game (one invite per friend). `expires_in_secs`: 60 to 3600 (tether's
     /// default, 15 minutes, when `None`). tether posts it in their DM as Josh, "via grapple".
+    /// `join` reaches only the friend's grapple.
     pub async fn send_invite(
         &self,
         recipient_id: &str,
         game: &InviteGame,
         expires_in_secs: Option<u32>,
+        join: Option<&InviteJoin>,
     ) -> Result<GameInvite> {
         if !valid_snowflake(recipient_id) {
             return Err(Error::UnknownUser);
@@ -257,6 +259,9 @@ impl Api {
         }
         if let Some(secs) = expires_in_secs {
             body["expires_in"] = json!(secs.clamp(INVITE_EXPIRES_MIN_SECS, INVITE_EXPIRES_MAX_SECS));
+        }
+        if let Some(join) = join {
+            body["join"] = join.to_value();
         }
         let url = self.config.api("/users/@me/game-invites");
         let res = self.send(|h| h.post(&url).json(&body)).await?;

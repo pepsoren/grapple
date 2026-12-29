@@ -72,11 +72,30 @@ impl PlayAction {
     }
 }
 
+/// The id an invite carries for a game. tether takes `steam:`, `epic:` and `manual:` only, so grapple's own games
+/// (`grapple:<slug>`) travel as `manual:<slug>`.
+#[cfg_attr(not(feature = "real"), allow(dead_code))]
+pub fn wire_id(id: &str) -> String {
+    match id.strip_prefix("grapple:") {
+        Some(slug) => format!("manual:{slug}"),
+        None => id.to_string(),
+    }
+}
+
+/// [`wire_id`] back. Ids of games added by hand are uuids, never a slug.
+fn own_id(wire: &str) -> Option<String> {
+    wire.strip_prefix("manual:").map(|slug| format!("grapple:{slug}"))
+}
+
 /// Which library game an invite's game is: by id; for a game added by hand (`manual:` ids differ per computer)
 /// also by name, an installed one first.
 pub fn match_invite_game<'a>(game_id: &str, name: &str, library: &'a [LibGame]) -> Option<&'a LibGame> {
     if let Some(g) = library.iter().find(|g| g.id == game_id) {
         return Some(g);
+    }
+    // One of grapple's own games, under the id tether takes.
+    if let Some(own) = own_id(game_id).and_then(|own| library.iter().find(|g| g.id == own)) {
+        return Some(own);
     }
     if !game_id.starts_with("manual:") {
         return None;
@@ -116,7 +135,7 @@ pub struct Person {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct InviteGameDto {
-    /// The sender's grapple id (`steam:<appid>`, `epic:<app name>`, `manual:<uuid>`).
+    /// The sender's grapple id (`steam:<appid>`, `epic:<app name>`, `manual:<uuid>`; see [`wire_id`]).
     pub id: String,
     pub name: String,
 }
@@ -256,6 +275,20 @@ mod tests {
         two.insert(0, game(Store::Manual, "cccc-3", "Minecraft", false));
         assert_eq!(decide("manual:x", "Minecraft", &two), PlayAction::Launch { game: "manual:aaaa-1".into() });
         assert_eq!(decide("manual:x", "!!", &lib), PlayAction::Missing { name: "!!".into() });
+    }
+
+    #[test]
+    fn grapples_own_games_travel_under_another_id() {
+        assert_eq!((wire_id("grapple:ours"), wire_id("epic:Sugar")), ("manual:ours".into(), "epic:Sugar".into()));
+        let mut lib = library();
+        assert_eq!(decide("manual:ours", "Ours", &lib), PlayAction::Missing { name: "Ours".into() }, "not offered");
+        lib.push(game(Store::Grapple, "ours", "Ours", false));
+        assert_eq!(decide("manual:ours", "Ours", &lib), PlayAction::Install { game: "grapple:ours".into() });
+        lib.last_mut().unwrap().installed = true;
+        assert_eq!(decide("manual:ours", "Ours", &lib), PlayAction::Launch { game: "grapple:ours".into() });
+        // The slug decides, not a game of that name added by hand.
+        lib.insert(0, game(Store::Manual, "dddd-4", "Ours", true));
+        assert_eq!(decide("manual:ours", "Ours", &lib), PlayAction::Launch { game: "grapple:ours".into() });
     }
 
     #[test]

@@ -607,7 +607,7 @@ async fn a_sign_in_without_the_invites_scope_needs_consent() {
     fake.with(|s| s.scopes = vec!["identify", "presence.game", "friends.read"]);
     tether.sign_in(&FakeBrowser::new(fake.origin())).await.unwrap();
     assert!(!tether.scopes().await.unwrap().contains(&"invites".to_string()));
-    assert!(matches!(tether.api().send_invite("200", &rocket_league(), None).await, Err(Error::NeedsConsent)));
+    assert!(matches!(tether.api().send_invite("200", &rocket_league(), None, None).await, Err(Error::NeedsConsent)));
     assert!(matches!(tether.api().invites(50).await, Err(Error::NeedsConsent)));
     assert!(matches!(tether.api().invite_settings().await, Err(Error::NeedsConsent)));
     assert!(fake.with(|s| s.invites.is_empty()));
@@ -618,7 +618,7 @@ async fn sends_lists_and_cancels_invites_with_gateway_events() {
     let (fake, tether, _store) = signed_in().await;
     let (gw, mut rx, _) = connected(&tether).await;
     assert!(gw.scopes().unwrap().contains(&"invites".to_string()));
-    let sent = tether.api().send_invite("200", &rocket_league(), Some(900)).await.unwrap();
+    let sent = tether.api().send_invite("200", &rocket_league(), Some(900), None).await.unwrap();
     assert_eq!((sent.sender_id.as_str(), sent.recipient_id.as_str(), sent.state), ("100", "200", InviteState::Sent));
     assert_eq!(sent.game.name, "Rocket League");
     // Exactly the contract's fields: nothing extra (tether answers 400 50035 to an unknown one).
@@ -628,7 +628,7 @@ async fn sends_lists_and_cancels_invites_with_gateway_events() {
 
     // A Steam game: the picture goes with it; no expiry named = tether's default.
     let cs2 = InviteGame::new("steam:730", "Counter-Strike 2", Some("steam:730")).unwrap();
-    let second = tether.api().send_invite("300", &cs2, None).await.unwrap();
+    let second = tether.api().send_invite("300", &cs2, None, None).await.unwrap();
     assert_eq!(fake.with(|s| s.invite_posts[1].get("expires_in").cloned()), None);
     assert_eq!(second.game.image.as_deref(), Some("steam:730"));
 
@@ -644,6 +644,13 @@ async fn sends_lists_and_cancels_invites_with_gateway_events() {
     assert!(fake.with(|s| s.invite_actions.iter().all(|(_, ct, len)| ct.is_none() && *len == 0)));
     // The sender cannot accept their own invite: with the scope held, 50001 means "the wrong side".
     assert!(matches!(tether.api().accept_invite(&second.id).await, Err(Error::NotAllowed)));
+    // With something to join: exactly the contract's shape, and never in what is logged.
+    let join = InviteJoin::text(" ours1:abc_-9 ").unwrap();
+    assert!(!format!("{join:?}").contains("abc"));
+    let with = tether.api().send_invite("200", &rocket_league(), None, Some(&join)).await.unwrap();
+    assert!(with.joinable);
+    assert_eq!(fake.with(|s| s.invite_posts[2]["join"].clone()), json!({ "kind": "text", "value": "ours1:abc_-9" }));
+    assert!(InviteJoin::text("  ").is_err() && InviteJoin::text("a\nb").is_err() && InviteJoin::text(&"x".repeat(257)).is_err());
     gw.shutdown().await;
 }
 
@@ -686,11 +693,11 @@ async fn accepts_declines_and_reads_invites_sent_to_me() {
 async fn invite_errors_are_the_contracts() {
     let (fake, tether, _store) = signed_in().await;
     let api = tether.api();
-    assert!(matches!(api.send_invite("400", &rocket_league(), None).await, Err(Error::CannotInvite)));
-    assert!(matches!(api.send_invite("100", &rocket_league(), None).await, Err(Error::UnknownUser)));
-    assert!(matches!(api.send_invite("12345", &rocket_league(), None).await, Err(Error::UnknownUser)));
+    assert!(matches!(api.send_invite("400", &rocket_league(), None, None).await, Err(Error::CannotInvite)));
+    assert!(matches!(api.send_invite("100", &rocket_league(), None, None).await, Err(Error::UnknownUser)));
+    assert!(matches!(api.send_invite("12345", &rocket_league(), None, None).await, Err(Error::UnknownUser)));
     fake.with(|s| s.sends_left = Some(0));
-    match api.send_invite("200", &rocket_league(), None).await {
+    match api.send_invite("200", &rocket_league(), None, None).await {
         Err(Error::RateLimited { retry_after_secs }) => assert_eq!(retry_after_secs, 30),
         other => panic!("expected a rate limit, got {other:?}"),
     }
@@ -701,7 +708,7 @@ async fn invite_errors_are_the_contracts() {
         assert!(matches!(api.invite(bad).await, Err(Error::UnknownInvite)), "{bad}");
     }
     assert_eq!(fake.with(|s| s.invite_actions.len()), before);
-    assert!(matches!(api.send_invite("2a", &rocket_league(), None).await, Err(Error::UnknownUser)));
+    assert!(matches!(api.send_invite("2a", &rocket_league(), None, None).await, Err(Error::UnknownUser)));
     assert!(matches!(InviteGame::new("gog:1", "x", None), Err(Error::Invalid(_))));
 }
 

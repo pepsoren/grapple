@@ -403,11 +403,11 @@ pub struct StorageDto {
     pub has_log: bool,
 }
 
-/// `true` for ids that look like `steam:<appid>`, `epic:<app_name>`, `manual:<uuid>`. Anything else is
+/// `true` for ids that look like `steam:<appid>`, `epic:<app_name>`, `manual:<uuid>`, `grapple:<slug>`. Anything else is
 /// rejected before it can reach a lookup (the art protocol is reachable from page content).
 pub fn valid_game_id(id: &str) -> bool {
     let Some((store, rest)) = id.split_once(':') else { return false };
-    matches!(store, "steam" | "epic" | "manual")
+    matches!(store, "steam" | "epic" | "manual" | "grapple")
         && !rest.is_empty()
         && !rest.starts_with('.')
         && rest.len() <= 128

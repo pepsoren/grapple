@@ -4,6 +4,8 @@
 //!   try_game <public key> <slug> <empty folder> <out>... [-- <game arguments>]
 //!
 //! `<out>` are folders grapple-publish made. TRY_SECONDS: how long the game runs (default 14; 0: do not start it).
+//! TRY_JOIN: a join code to start with, as if Play was pressed on an invite while the game was closed.
+//! TRY_JOIN_LATER: a join code sent while it runs, once its menu is up.
 
 use grapple_core::fsutil::read_at;
 use grapple_core::job::{Control, Progress};
@@ -11,7 +13,7 @@ use grapple_core::{Art, Game, GameId, LaunchEvent, Store};
 use grapple_games::catalogue::CatalogueGame;
 use grapple_games::engine::{Engine, Hosts, Outcome};
 use grapple_games::installed;
-use grapple_games::link::{Limits, Link, Person, ToGame, VERSION};
+use grapple_games::link::{FromGame, Limits, Link, Person, ToGame, VERSION, join_code};
 use grapple_launch::grapple_game::LinkOpener;
 use grapple_launch::{LaunchSettings, Launcher, MemorySink};
 use std::error::Error;
@@ -71,6 +73,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let extra = args.iter().position(|a| a == "--").map(|i| args.split_off(i).split_off(1)).unwrap_or_default();
     let [key, slug, dir, outs @ ..] = &args[..] else { return Err("usage: try_game <public key> <slug> <empty folder> <out>... [-- <game arguments>]".into()) };
     let dir = std::path::absolute(dir)?;
+    let code = |var: &str| match std::env::var(var) {
+        Ok(c) if !join_code(&c) => Err(format!("{var} is not a join code: 1 to 200 of A-Z a-z 0-9 _ -")),
+        c => Ok(c.ok()),
+    };
+    let (join, later) = (code("TRY_JOIN")?, code("TRY_JOIN_LATER")?);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = leak(format!("http://{}/{slug}.json", listener.local_addr()?));
@@ -105,12 +112,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let g = Game { id: id.clone(), store: Store::Grapple, name: slug.into(), sort_name: slug.into(), installed: true, install_dir: Some(dir.clone()), size_bytes: None, art: Art::default(), store_playtime_min: 0, last_played: None, status: None };
     let started = Instant::now();
     let opener = LinkOpener::new(move |_| {
+        let mut later = later.clone();
         let me = Person { id: "1".into(), name: "Sam".into(), avatar: None };
-        let mut link = Link::open(ToGame::Welcome { v: VERSION, me: Some(me), lang: "en".into(), join: None }, Limits::default())?;
+        let mut link = Link::open(ToGame::Welcome { v: VERSION, me: Some(me), lang: "en".into(), join: join.clone() }, Limits::default())?;
         let env = link.env().clone();
         tokio::spawn(async move {
             while let Some(m) = link.events.recv().await {
                 println!("{:.1} s: the game says {m:?}", started.elapsed().as_secs_f64());
+                if m == FromGame::Ready
+                    && let Some(code) = later.take()
+                {
+                    println!("{:.1} s: told to join", started.elapsed().as_secs_f64());
+                    link.sender.send(ToGame::Join { code }).await;
+                }
             }
             println!("{:.1} s: the link is closed", started.elapsed().as_secs_f64());
         });

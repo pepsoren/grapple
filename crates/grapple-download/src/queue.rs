@@ -20,7 +20,7 @@ pub struct Row {
     pub id: String,
     pub store: DlStore,
     pub kind: DlKind,
-    /// The drive folder (Epic: where the game folder goes; Steam: the library).
+    /// The drive folder (Epic, grapple: where the game folder goes; Steam: the library).
     pub target_dir: String,
     pub position: i64,
     pub state: String,
@@ -54,7 +54,11 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 
 fn store_of(s: &str) -> DlStore {
-    if s == "steam" { DlStore::Steam } else { DlStore::Epic }
+    match s {
+        "steam" => DlStore::Steam,
+        "grapple" => DlStore::Grapple,
+        _ => DlStore::Epic,
+    }
 }
 fn kind_of(s: &str) -> DlKind {
     if s == "update" { DlKind::Update } else { DlKind::Install }

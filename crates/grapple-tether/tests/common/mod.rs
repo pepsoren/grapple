@@ -435,7 +435,7 @@ async fn send_invite(AxState((state, _)): AxState<St>, headers: HeaderMap, Json(
     s.counter += 1;
     let id = format!("15751623975119{:05}", s.counter);
     let game = json!({ "id": body["game"]["id"], "name": body["game"]["name"], "image": body["game"]["image"].as_str().map(String::from).or_else(|| body["game"]["id"].as_str().filter(|g| g.starts_with("steam:")).map(String::from)) });
-    let invite = invite_json(&id, ME, to, game, "sent", "2099-01-01T00:00:00.000Z", false);
+    let invite = invite_json(&id, ME, to, game, "sent", "2099-01-01T00:00:00.000Z", body.get("join").is_some());
     s.invites.push(invite.clone());
     dispatch_update(&s, "GAME_INVITE_CREATE", &invite);
     (StatusCode::CREATED, Json(invite)).into_response()

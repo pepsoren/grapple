@@ -169,6 +169,24 @@ pub fn clean_old(game_dir: &Path) -> Result<u64> {
     Ok(freed)
 }
 
+/// Throw away a download that was not finished, and the folder when nothing else is in it (a first install).
+pub fn discard(game_dir: &Path) -> Result<()> {
+    drop_staging(game_dir)?;
+    let _ = fs::remove_dir(game_dir);
+    Ok(())
+}
+
+/// May a game be installed here: nothing there yet, or only what grapple put there for this very game?
+pub fn free_for(game_dir: &Path, slug: &str) -> bool {
+    if let Some(c) = current(game_dir) {
+        return c.game == slug;
+    }
+    match fs::read_dir(game_dir) {
+        Ok(d) => d.flatten().all(|e| ["current.json", "current.tmp", "builds", "lists", "staging"].iter().any(|n| e.file_name() == *n)),
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
 pub(crate) fn drop_staging(game_dir: &Path) -> Result<()> {
     remove_dir(&staging(game_dir))
 }

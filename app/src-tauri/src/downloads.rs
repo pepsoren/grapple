@@ -72,6 +72,12 @@ impl Host for DlHost {
         crate::store::notify_desktop(format!("{name} is ready"), String::new());
     }
 
+    fn installed(&self, id: &str) {
+        let Some(state) = self.app.try_state::<Arc<AppState>>() else { return };
+        let (state, id) = (state.inner().clone(), id.to_string());
+        tauri::async_runtime::spawn(async move { state.backend.installed(&id).await });
+    }
+
     fn steam_game_running(&self) -> bool {
         self.launcher.running().iter().any(|(g, _)| g.0.starts_with("steam:"))
     }

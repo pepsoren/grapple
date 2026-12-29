@@ -15,6 +15,8 @@ mod downloads;
 // Game invites: the deep link, what Play means here, the shapes the UI gets (tether's side: tether_svc.rs).
 mod invites;
 #[cfg(feature = "real")]
+mod games;
+#[cfg(feature = "real")]
 mod manual_games;
 #[cfg(feature = "real")]
 mod nowplaying;
@@ -202,6 +204,7 @@ fn main() {
             commands::downloads_pause_all,
             commands::update_now,
             commands::check_update,
+            commands::grapple_games,
             commands::eos_overlay_set,
             commands::art_custom,
             commands::art_pick,

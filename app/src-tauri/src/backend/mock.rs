@@ -380,6 +380,11 @@ impl Backend {
         Ok(())
     }
 
+    /// MOCK: none.
+    pub fn grapple_games(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// MOCK: Epic games have an update, everything else is up to date.
     pub async fn check_update(&self, id: &str) -> Result<serde_json::Value> {
         Ok(serde_json::json!(if id.starts_with("epic:") { "available" } else { "upToDate" }))

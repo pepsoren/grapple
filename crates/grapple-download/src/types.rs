@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub enum DlStore {
     Steam,
     Epic,
+    /// Games grapple installs and updates itself (grapple-games).
+    Grapple,
 }
 
 impl DlStore {
@@ -14,6 +16,7 @@ impl DlStore {
         match self {
             DlStore::Steam => "steam",
             DlStore::Epic => "epic",
+            DlStore::Grapple => "grapple",
         }
     }
 }

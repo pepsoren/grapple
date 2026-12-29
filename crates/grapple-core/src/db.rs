@@ -137,6 +137,17 @@ impl Db {
         Ok(())
     }
 
+    /// Add or change one game (grapple's own games, which no scan finds).
+    pub fn put_game(&self, g: &Game) -> Result<()> {
+        let store = serde_json::to_value(g.store)?;
+        self.lock().execute(
+            "INSERT INTO games(id, store, sort_name, json) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET store = ?2, sort_name = ?3, json = ?4",
+            params![g.id.0, store.as_str().unwrap_or(""), g.sort_name, serde_json::to_string(g)?],
+        )?;
+        Ok(())
+    }
+
     /// Remove one game from the cache (used for manual entries). Sessions and favourites stay.
     pub fn remove_game(&self, game: &GameId) -> Result<()> {
         self.lock().execute("DELETE FROM games WHERE id = ?1", params![game.0])?;

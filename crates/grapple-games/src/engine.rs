@@ -190,13 +190,7 @@ impl Engine {
         let r = self.install_inner(game, list, game_dir, control, progress).await;
         if control.get() == CANCEL && !matches!(r, Ok(Outcome::Done(_))) {
             let dir = game_dir.to_path_buf();
-            blocking(move || {
-                installed::drop_staging(&dir)?;
-                // Only when nothing else is in it (a cancelled first install).
-                let _ = fs::remove_dir(&dir);
-                Ok(())
-            })
-            .await?;
+            blocking(move || installed::discard(&dir)).await?;
             return Ok(Outcome::Cancelled);
         }
         if !control.running() && r.is_err() {

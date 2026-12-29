@@ -167,7 +167,25 @@ pub enum InviteJoin {
     Text(Secret),
 }
 
+/// tether's limit for a `join` text (characters).
+const JOIN_MAX_CHARS: usize = 256;
+
 impl InviteJoin {
+    /// A text to send along, checked like tether checks it.
+    pub fn text(s: &str) -> Result<InviteJoin> {
+        let s = s.trim();
+        if s.is_empty() || s.chars().count() > JOIN_MAX_CHARS || s.chars().any(char::is_control) {
+            return Err(Error::Invalid("this can't be sent in an invite".into()));
+        }
+        Ok(InviteJoin::Text(Secret::new(s)))
+    }
+
+    pub(crate) fn to_value(&self) -> Value {
+        match self {
+            InviteJoin::Text(t) => serde_json::json!({ "kind": "text", "value": t.expose() }),
+        }
+    }
+
     /// From the wire's `{"kind": "text", "value": "..."}`; `None` for a missing, empty or unknown one.
     pub fn from_value(v: &Value) -> Option<InviteJoin> {
         match v.get("kind")?.as_str()? {

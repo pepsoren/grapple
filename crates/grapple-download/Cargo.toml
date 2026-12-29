@@ -12,6 +12,7 @@ testkit = []
 
 [dependencies]
 grapple-core.workspace = true
+grapple-games.workspace = true
 grapple-launch.workspace = true
 grapple-scan.workspace = true
 serde.workspace = true
