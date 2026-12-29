@@ -45,10 +45,10 @@ SingleMainWindow=true
 MimeType=x-scheme-handler/grapple;
 EOF
 
-# "Start at login", if it is on: point it at the installed program too.
+# "Start at login", if it is on: point it at the installed program too, and keep how it starts (`--hidden` or not).
 auto="$config/autostart/grapple.desktop"
 if [ -f "$auto" ]; then
-  sed -i "s|^Exec=.*|Exec=\"$bin\" --hidden|" "$auto"
+  sed -E -i "s|^Exec=(\"[^\"]*\"\|[^ ]*)|Exec=\"$bin\"|" "$auto"
 fi
 
 command -v update-desktop-database >/dev/null && update-desktop-database -q "$data/applications" || true
