@@ -235,10 +235,19 @@ async fn resume_after_an_abort_mid_way() {
     let j = job(&w, Kind::Install);
     let mut c = cfg();
     c.limit = Arc::new(RateLimit::new(W as u64 * 20));
-    // The process "dies": the future is dropped wherever it is.
-    let _ = tokio::time::timeout(Duration::from_millis(700), engine::run(&c, &j, Some(b), Control::new(), Progress::new())).await;
+    let journaled = || std::fs::read_to_string(j.install_path.join(".grapple-download/journal")).unwrap_or_default().lines().count();
+    // The process "dies" once something is saved: the future is dropped wherever it is.
+    let first = async {
+        while journaled() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        out = engine::run(&c, &j, Some(b), Control::new(), Progress::new()) => panic!("over before the abort: {out:?}"),
+        _ = tokio::time::timeout(Duration::from_secs(30), first) => {}
+    }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let journaled = std::fs::read_to_string(j.install_path.join(".grapple-download/journal")).unwrap_or_default().lines().count();
+    let journaled = journaled();
     assert!(journaled > 0, "some chunks were journaled before the abort");
     let out = engine::run(&cfg(), &j, None, Control::new(), Progress::new()).await.unwrap();
     assert!(matches!(out, Outcome::Done { .. }));

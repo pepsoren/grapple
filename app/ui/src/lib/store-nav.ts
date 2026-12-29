@@ -8,6 +8,8 @@ export type StorePage =
   | { kind: 'front' }
   | { kind: 'game'; key: StoreKey }
   | { kind: 'wishlist' }
+  /** One of grapple's own games. */
+  | { kind: 'own'; id: string }
 
 interface Nav {
   page: StorePage
@@ -43,6 +45,11 @@ export function storeHome() {
 }
 
 export const openStoreGame = (key: StoreKey) => go({ kind: 'game', key })
+/** Opened from its own page (a picture that became the page): nothing changes. */
+export function openOwnGame(id: string) {
+  const cur = storeNav.get().page
+  if (uiStore.get().route !== 'store' || cur.kind !== 'own' || cur.id !== id) go({ kind: 'own', id })
+}
 export const openWishlist = () => go({ kind: 'wishlist' })
 /** Store settings live in Settings › Store. */
 export const openStoreSettings = () => openSettings('store')

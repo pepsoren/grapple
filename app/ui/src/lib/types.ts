@@ -30,6 +30,15 @@ export interface Game {
   hidden: boolean
 }
 
+/** What a running game of grapple's own says about itself (`game-link`). */
+export interface GameLink { game: GameId; connected: boolean; ready: boolean; text: string; joinable: boolean }
+
+/** `grapple_games`: a game grapple installs itself, whether it is in the library or not. */
+export interface OwnGame extends Pick<Game, 'id' | 'name' | 'installed' | 'size_bytes' | 'art' | 'art_v'> {
+  build: string | null
+  link: GameLink | null
+}
+
 /** grapple_core::PlayStats */
 export interface PlayStats {
   total_min: number

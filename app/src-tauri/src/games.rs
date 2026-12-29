@@ -19,6 +19,7 @@ use grapple_launch::grapple_game::LinkOpener;
 use grapple_tether::InviteJoin;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc};
@@ -91,6 +92,8 @@ struct Inner {
     joins: Mutex<HashMap<String, (String, Instant)>>,
     starting: Mutex<HashSet<String>>,
     asked: Mutex<HashMap<String, Instant>>,
+    /// Their pictures, by id.
+    arts: HashMap<String, Art>,
 }
 
 #[derive(Clone)]
@@ -129,7 +132,7 @@ fn language(vars: impl Fn(&str) -> Option<String>) -> String {
         .unwrap_or_else(|| "en".into())
 }
 
-fn game_of(id: &str, name: &str) -> Game {
+fn game_of(id: &str, name: &str, art: Art) -> Game {
     Game {
         id: GameId(id.into()),
         store: Store::Grapple,
@@ -138,7 +141,7 @@ fn game_of(id: &str, name: &str) -> Game {
         installed: false,
         install_dir: None,
         size_bytes: None,
-        art: Art::default(),
+        art,
         store_playtime_min: 0,
         last_played: None,
         status: None,
@@ -153,10 +156,13 @@ impl Games {
         launcher: Launcher,
         tether: TetherService,
         events: mpsc::Sender<LaunchEvent>,
+        art_dir: &Path,
         tell: impl Fn(&LinkState) + Send + Sync + 'static,
     ) -> Games {
+        let arts = downloads.grapple_games().into_iter().map(|g| (g.id.clone(), crate::own_art::art(art_dir, slug(&g.id)))).collect();
         let me = Games {
             inner: Arc::new(Inner {
+                arts,
                 db,
                 downloads,
                 launcher,
@@ -183,6 +189,14 @@ impl Games {
 
     // ---- the library
 
+    fn art(&self, id: &str) -> Art {
+        self.inner.arts.get(id).cloned().unwrap_or_default()
+    }
+
+    fn game(&self, id: &str, name: &str) -> Game {
+        game_of(id, name, self.art(id))
+    }
+
     /// Bring the library's entries in line with what is on disk. A game that was uninstalled stays, as not installed.
     pub fn sync_library(&self) -> anyhow::Result<()> {
         let known = self.inner.db.games()?;
@@ -191,8 +205,9 @@ impl Games {
             if old.is_none() && g.installed.is_none() {
                 continue;
             }
-            let mut new = old.cloned().unwrap_or_else(|| game_of(&g.id, &g.name));
+            let mut new = old.cloned().unwrap_or_else(|| self.game(&g.id, &g.name));
             new.name = g.name.clone();
+            new.art = self.art(&g.id);
             new.sort_name = sort_name(&g.name);
             new.installed = g.installed.is_some();
             (new.install_dir, new.size_bytes) = g.installed.map(|(dir, cur)| (dir, cur.size)).unzip();
@@ -205,7 +220,7 @@ impl Games {
 
     /// The games grapple could install that are not in this library.
     pub fn offered(&self, library: &[Game]) -> Vec<Game> {
-        self.inner.downloads.grapple_games().iter().filter(|g| library.iter().all(|l| l.id.0 != g.id)).map(|g| game_of(&g.id, &g.name)).collect()
+        self.inner.downloads.grapple_games().iter().filter(|g| library.iter().all(|l| l.id.0 != g.id)).map(|g| self.game(&g.id, &g.name)).collect()
     }
 
     pub fn list(&self) -> Vec<OwnGameDto> {
@@ -520,7 +535,7 @@ impl Games {
 
     async fn invite(&self, id: &str, to: &str, code: &str) -> Result<(), &'static str> {
         let join = InviteJoin::text(&join_text(id, code)).map_err(|_| "invalid")?;
-        let game = self.inner.db.games().unwrap_or_default().into_iter().find(|g| g.id.0 == id).unwrap_or_else(|| game_of(id, &self.name(id)));
+        let game = self.inner.db.games().unwrap_or_default().into_iter().find(|g| g.id.0 == id).unwrap_or_else(|| self.game(id, &self.name(id)));
         self.inner.tether.invite_from_game(&game, to, &join).await
     }
 
@@ -594,7 +609,7 @@ mod tests {
         use grapple_launch::{LaunchSettings, MemorySink};
         use grapple_tether::{MemoryStore, Tether, TetherConfig};
         use serde_json::{Value, json};
-        use std::path::{Path, PathBuf};
+        use std::path::PathBuf;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
 
@@ -714,7 +729,7 @@ done
                 let (tx, events) = mpsc::channel(256);
                 let states: Arc<Mutex<Vec<LinkState>>> = Arc::default();
                 let sink = states.clone();
-                let games = Games::new(db.clone(), downloads.clone(), launcher.clone(), svc.clone(), tx, move |s| lock(&sink).push(s.clone()));
+                let games = Games::new(db.clone(), downloads.clone(), launcher.clone(), svc.clone(), tx, &tmp.path().join("own-art"), move |s| lock(&sink).push(s.clone()));
                 World { slug, id: format!("grapple:{slug}"), tmp, fake, svc, plays, downloads, launcher, games, states, events, lists, db }
             }
 

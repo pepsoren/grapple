@@ -4,7 +4,8 @@
 // v1 sends direct messages only, so the mockup's "Direct message / Voice" choice is not drawn.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { gameById, useGames } from '../lib/games'
+import { useGames } from '../lib/games'
+import { useAnyGame } from '../lib/own'
 import {
   accept, againList, cancelOpen, chip, closeOpen, closePicker, decline, inviteAgain, isOpen, markSeen, openPicker, playWord, sendInvites,
   stateAt, useInvites, visible, type PickerAnchor,
@@ -274,7 +275,6 @@ export function InviteOpen() {
   const now = useInvites((s) => s.now)
   const signedIn = useTether((s) => s.signedIn)
   const signingIn = useTether((s) => s.signingIn)
-  const games = useGames((s) => s.all)
   useEffect(() => {
     if (!o) return
     const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); closeOpen() } }
@@ -283,7 +283,7 @@ export function InviteOpen() {
   }, [o])
   if (!o) return null
   const i = o.invite
-  const lib = i?.library_game ? games.find((g) => g.id === i.library_game) ?? gameById(i.library_game) : undefined
+  const lib = useAnyGame(o?.invite?.library_game)
   const art = lib ? backdrop(lib) : { url: null, blur: false }
   const st = i ? stateAt(i, Date.now()) : null
   // Play again is allowed on an accepted invite until its time is up.

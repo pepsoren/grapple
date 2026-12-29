@@ -203,16 +203,17 @@ impl Backend {
         tether.start();
 
         let art = Arc::new(ArtIndex::with_custom(grapple_launch::paths::data_home().join("grapple").join("art")));
-        let art_v = art.update(&cached);
         let (tx, mut rx) = mpsc::channel::<LaunchEvent>(64);
-        let names = Arc::new(std::sync::RwLock::new(cached.iter().map(|g| (g.id.0.clone(), g.name.clone())).collect()));
         let downloads = crate::downloads::init(app, launcher.clone());
         let games = downloads.clone().map(|d| {
             let emit_to = app.clone();
-            Games::new(db.clone(), d, launcher.clone(), tether.clone(), tx.clone(), move |s| {
+            Games::new(db.clone(), d, launcher.clone(), tether.clone(), tx.clone(), &grapple_launch::paths::data_home().join("grapple").join("own-art"), move |s| {
                 let _ = emit_to.emit("game-link", s);
             })
         });
+        let shown: Vec<Game> = cached.iter().cloned().chain(games.as_ref().map(|g| g.offered(&cached)).unwrap_or_default()).collect();
+        let art_v = art.update(&shown);
+        let names = Arc::new(std::sync::RwLock::new(names_of(&shown)));
         let me = Backend { app: app.clone(), db, launcher, events: tx.clone(), art_v: Arc::new(std::sync::RwLock::new(art_v)), art, names, tether, downloads, games, scanned: Default::default() };
         me.sync_launch_settings(&cached);
         me.launcher.set_known_games(&cached);
@@ -317,6 +318,11 @@ impl Backend {
     /// Grapple's own games that are not in the library yet.
     fn offered(&self, library: &[Game]) -> Vec<Game> {
         self.games.as_ref().map(|g| g.offered(library)).unwrap_or_default()
+    }
+
+    /// The library and what is offered next to it: every game that has a name and pictures in grapple.
+    fn with_offered(&self, library: &[Game]) -> Vec<Game> {
+        library.iter().cloned().chain(self.offered(library)).collect()
     }
 
     /// Recompute the launcher's manual entries and per-game switches from the Db.
@@ -453,8 +459,9 @@ impl Backend {
                 g.sync_library()?;
             }
             let all = me.all_games()?;
-            *me.art_v.write().unwrap() = me.art.update(&all);
-            *me.names.write().unwrap() = all.iter().map(|g| (g.id.0.clone(), g.name.clone())).collect();
+            let shown = me.with_offered(&all);
+            *me.art_v.write().unwrap() = me.art.update(&shown);
+            *me.names.write().unwrap() = names_of(&shown);
             me.sync_launch_settings(&all); // first: the watcher knows hand-added games from these settings
             me.launcher.set_known_games(&all);
             me.tether.set_library(&all, &me.offered(&all));
@@ -570,7 +577,7 @@ impl Backend {
     /// Re-index the art (a picture was picked or reset), so URLs carry a new `?v=`.
     fn refresh_art(&self) -> Result<()> {
         let games = self.all_games()?;
-        *self.art_v.write().unwrap() = self.art.update(&games);
+        *self.art_v.write().unwrap() = self.art.update(&self.with_offered(&games));
         Ok(())
     }
 
@@ -661,8 +668,16 @@ impl Backend {
     }
 
     /// Grapple's own games: what is offered, what is installed, and what a running one says.
-    pub fn grapple_games(&self) -> Vec<OwnGameDto> {
-        self.games.as_ref().map(Games::list).unwrap_or_default()
+    pub fn grapple_games(&self) -> Vec<OfferedDto> {
+        let has = |id: &str, k: ArtKind| self.art.path(id, k).is_some_and(|p| p.exists());
+        let list = self.games.as_ref().map(Games::list).unwrap_or_default();
+        list.into_iter()
+            .map(|own| OfferedDto {
+                art: ArtFlags { cover: has(&own.id, ArtKind::Cover), hero: has(&own.id, ArtKind::Hero), logo: has(&own.id, ArtKind::Logo), icon: has(&own.id, ArtKind::Icon) },
+                art_v: self.art_v.read().unwrap().get(&own.id).copied().unwrap_or(0),
+                own,
+            })
+            .collect()
     }
 
     /// "Check for update": `"upToDate" | "available" | "queued" | "downloading" | "paused" | "failed" | "epicLauncher"`.
@@ -744,7 +759,7 @@ impl Backend {
     /// The library changed without a scan.
     fn library_changed(&self) {
         if let Ok(games) = self.all_games() {
-            *self.names.write().unwrap() = games.iter().map(|g| (g.id.0.clone(), g.name.clone())).collect();
+            *self.names.write().unwrap() = names_of(&self.with_offered(&games));
             self.sync_launch_settings(&games); // first: the watcher knows hand-added games from these settings
             self.launcher.set_known_games(&games);
             self.tether.set_library(&games, &self.offered(&games));
@@ -1001,6 +1016,19 @@ impl Backend {
         let from = self.tether.set_invite_settings(from).await.map_err(|e| anyhow!(e))?;
         Ok(invites_from_name(from).into())
     }
+}
+
+fn names_of(games: &[Game]) -> HashMap<String, String> {
+    games.iter().map(|g| (g.id.0.clone(), g.name.clone())).collect()
+}
+
+/// One of grapple's own games, with its pictures (it may not be in the library).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OfferedDto {
+    #[serde(flatten)]
+    own: OwnGameDto,
+    art: ArtFlags,
+    art_v: u64,
 }
 
 fn invites_from_name(from: grapple_tether::InvitesFrom) -> &'static str {

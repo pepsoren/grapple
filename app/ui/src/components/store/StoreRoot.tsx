@@ -3,6 +3,7 @@
 import { useEffect, useLayoutEffect } from 'react'
 import { isPageKey } from '../../lib/keys'
 import { registerStoreScroller, storeBack, storeNav, useStoreNav } from '../../lib/store-nav'
+import { OwnPage } from '../Own'
 import { Front } from './Front'
 import { GamePage } from './GamePage'
 import { WishlistPage } from './WishlistPage'
@@ -36,6 +37,7 @@ export default function StoreRoot({ scroller }: { scroller: React.RefObject<HTML
     <div className="app st-page" ref={scroller}>
       {page.kind === 'front' && <Front />}
       {page.kind === 'game' && <GamePage gameKey={page.key} />}
+      {page.kind === 'own' && <OwnPage id={page.id} />}
       {page.kind === 'wishlist' && <WishlistPage />}
     </div>
   )

@@ -11,6 +11,7 @@ import { Avatar } from './Avatar'
 import { Cover, backdrop, url } from './Art'
 import { DotsIcon, PlayIcon, PlusIcon, TetherIcon } from './Icons'
 import { InviteButton } from './Invites'
+import { OwnActions } from './Own'
 import { HomePicks } from './store/HomePicks'
 import { PlayButton } from './PlayButton'
 import { settingsStore, useSettings } from '../lib/settings'
@@ -138,8 +139,9 @@ function Hero({ game }: { game: Game }) {
           <span><b>{stats ? hm(stats.this_week_min) : '—'}</b><br />this week</span>
         </div>
         <div className="actions">
-          <PlayButton g={game} />
-          <InviteButton game={game.id} />
+          {game.store === 'grapple'
+            ? <OwnActions g={game}><InviteButton game={game.id} /></OwnActions>
+            : <><PlayButton g={game} /><InviteButton game={game.id} /></>}
           <button className="btn ghost" title="Details (Tab)" onClick={() => setDrawer(!uiStore.get().drawer)}><DotsIcon /></button>
           {note && showFriends && <span className="friend-note"><TetherIcon className="accent" />{note}</span>}
         </div>

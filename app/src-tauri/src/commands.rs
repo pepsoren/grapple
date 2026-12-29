@@ -198,7 +198,7 @@ pub async fn check_update(state: St<'_>, game: String) -> Res<serde_json::Value>
     state.backend.check_update(&game).await.map_err(err)
 }
 
-/// Grapple's own games: `[{id, name, installed, build, size_bytes, link}]`. `link` is what a running one says (also
+/// Grapple's own games: `[{id, name, installed, build, size_bytes, link, art, art_v}]`. `link` is what a running one says (also
 /// sent as `game-link`): `{game, connected, ready, text, joinable}`.
 #[tauri::command]
 pub fn grapple_games(state: St<'_>) -> Res<serde_json::Value> {

@@ -1808,7 +1808,7 @@ dependencies = [
 
 [[package]]
 name = "grapple"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1853,7 +1853,7 @@ dependencies = [
 
 [[package]]
 name = "grapple-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "directories",
@@ -1870,7 +1870,7 @@ dependencies = [
 
 [[package]]
 name = "grapple-download"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "flate2",
@@ -1897,7 +1897,7 @@ dependencies = [
 
 [[package]]
 name = "grapple-games"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1920,7 +1920,7 @@ dependencies = [
 
 [[package]]
 name = "grapple-launch"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "grapple-core",
@@ -1938,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "grapple-scan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "grapple-core",
@@ -1952,7 +1952,7 @@ dependencies = [
 
 [[package]]
 name = "grapple-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "chrono",
@@ -1975,7 +1975,7 @@ dependencies = [
 
 [[package]]
 name = "grapple-tether"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.22.1",

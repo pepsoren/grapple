@@ -10,7 +10,12 @@ const assets = resolve(here, '../../mockups/assets')
 // Dev only: serves /@dev-art/<id>/<kind> from mockups/assets, the same mapping as the Rust mock backend,
 // so the UI can be developed in a plain browser (src/lib/devbackend.ts).
 function devArt(): Plugin {
+  const own = resolve(here, '../src-tauri/own-art')
   const pick = (id: string, kind: string): string | null => {
+    if (decodeURIComponent(id).startsWith('grapple:')) {
+      const f = join(own, decodeURIComponent(id).slice(8), kind + (kind === 'logo' ? '.svg' : '.webp'))
+      return f.startsWith(own) && existsSync(f) ? f : null
+    }
     const sid = decodeURIComponent(id).split(':')[1] ?? ''
     const c: Record<string, string[]> = {
       cover: [`${sid}-cover.jpg`, `covers/${sid}.jpg`, `dl/${sid}-tall.jpg`],
@@ -38,7 +43,7 @@ function devArt(): Plugin {
         const [, id, kind] = (req.url ?? '').split('?')[0].split('/')
         const f = id && kind ? pick(id, kind) : null
         if (!f) { res.statusCode = 404; res.end(); return }
-        res.setHeader('Content-Type', f.endsWith('.png') ? 'image/png' : 'image/jpeg')
+        res.setHeader('Content-Type', f.endsWith('.png') ? 'image/png' : f.endsWith('.svg') ? 'image/svg+xml' : f.endsWith('.webp') ? 'image/webp' : 'image/jpeg')
         createReadStream(f).pipe(res)
       })
     },

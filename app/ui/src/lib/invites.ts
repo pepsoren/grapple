@@ -2,9 +2,9 @@
 // `invites-changed`), the friend picker's state, and what Play on an invite opens here. Rust talks to tether and
 // decides what Play means (src-tauri/src/invites.rs); an installed game is already launching when an answer comes.
 import { copyText } from './clipboard'
-import { gameById } from './games'
 import { api, events } from './ipc'
 import { installGame } from './library'
+import { anyGame, isOwn } from './own'
 import { createStore, useStore } from './store'
 import { openStoreGame, storeHome, storeSearch } from './store-nav'
 import { toast } from './ui'
@@ -44,8 +44,10 @@ export function chip(i: InviteDto, now: number): { text: string; tone: '' | 'ok'
   }
 }
 
-/** Play's word for an invite to Josh: what it does here. */
-export const playWord = (i: Pick<InviteDto, 'play'>) => (i.play === 'install' ? 'Install' : i.play === 'store' ? 'Get' : 'Play')
+/** Play's word for an invite to Josh: what it does here. One of grapple's own games starts by itself once it is
+ *  installed. */
+export const playWord = (i: Pick<InviteDto, 'play' | 'library_game'>) =>
+  (i.play === 'install' ? (isOwn(i.library_game ?? '') ? 'Install and play' : 'Install') : i.play === 'store' ? 'Get' : 'Play')
 
 /** How long a sent invite stays in the list after it ended (so "Lerato joined" can still be seen). */
 const KEEP_ENDED_MS = 15 * 60_000
@@ -185,7 +187,7 @@ export function handlePlay(o: PlayOutcome) {
   const a = o.action
   if (o.error) toast(o.error)
   else if (a.kind === 'install') {
-    const g = gameById(a.game)
+    const g = anyGame(a.game)
     if (g) installGame(g)
     else toast(`${o.name} isn't in your library`)
   } else if (a.kind === 'store') {

@@ -13,6 +13,7 @@ import { api, inTauri } from './lib/ipc'
 import { startDownloads } from './lib/downloads'
 import { gamesStore, startGames } from './lib/games'
 import { goLibrary } from './components/TopBar'
+import { startOwn } from './lib/own'
 import { startSession } from './lib/session'
 import { loadSettings, settingsStore } from './lib/settings'
 import { openStore } from './lib/store-nav'
@@ -35,6 +36,7 @@ if (inTauri) {
 
 // Start the data requests before React renders, so they overlap with the bundle work.
 startGames()
+startOwn()
 void injectThemeOverride()
 startSession()
 // "Open on" (Settings › General): the first page, unless something else was opened meanwhile.

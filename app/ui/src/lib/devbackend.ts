@@ -12,7 +12,7 @@ function devGames(): Game[] {
   const q = new URLSearchParams(location.search).get('games')
   if (q === 'none') return games.map((g) => ({ ...g, installed: false }))
   if (q === 'plain') return games.map((g, i) => (i % 3 ? g : { ...g, art: { ...g.art, cover: false } }))
-  return games
+  return ownInstalled ? games : games.filter((g) => g !== desiri)
 }
 
 export function listen(event: string, cb: Handler): () => void {
@@ -45,6 +45,17 @@ const games: Game[] = rows.map((r) => {
     favourite: favs.has(id), hidden: false,
   }
 })
+
+/** Grapple's own game. `?own=install|installing|paused|error|update|play` (install when left out). */
+const ownState = new URLSearchParams(location.search).get('own') ?? 'install'
+let ownInstalled = ownState === 'update' || ownState === 'play'
+const desiri: Game = {
+  id: 'grapple:desiri', store: 'grapple', name: 'Desiri', sort_name: 'desiri', installed: true, size_bytes: 512e6,
+  art: { cover: true, hero: true, logo: true, icon: true }, art_v: 1, playtime_min: 0, last_played: ownState === 'play' ? 1798560000 : null,
+  status: null, favourite: false, hidden: false,
+}
+games.push(desiri)
+listen('own-installed', (on) => { ownInstalled = !!on; emit('games-changed') })
 
 function stats(id: GameId): PlayStats {
   const g = games.find((x) => x.id === id)!
@@ -121,6 +132,10 @@ export async function invoke(cmd: string, args: Record<string, unknown> = {}): P
   }
   switch (cmd) {
     case 'list_games': return devGames().map((g) => ({ ...g, favourite: favs.has(g.id), hidden: hides(g) }))
+    case 'grapple_games': {
+      const { id, name, size_bytes, art, art_v } = desiri
+      return [{ id, name, size_bytes: ownInstalled ? size_bytes : null, art, art_v, installed: ownInstalled, build: ownInstalled ? '0.1.725' : null, link: null }]
+    }
     case 'game_stats': return stats(args.id as GameId)
     case 'library_stats': {
       const inst = games.filter((g) => g.installed)
@@ -152,7 +167,7 @@ export async function invoke(cmd: string, args: Record<string, unknown> = {}): P
     case 'platform': {
       // ?os=windows shows what Windows gets.
       const os = new URLSearchParams(location.search).get('os') ?? 'linux'
-      return { os, version: '0.2.0', window_buttons: os === 'windows' }
+      return { os, version: '0.3.0', window_buttons: os === 'windows' }
     }
     case 'hide_main': return
     case 'library_info': {

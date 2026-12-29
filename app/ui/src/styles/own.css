@@ -1,0 +1,83 @@
+/* Grapple's own games: the store's first picture and the game's page (mockups/10-desiri.html). Tokens only. */
+.own { position: relative; overflow: hidden; background: var(--cover-bg); }
+.own-page { height: 100vh; min-height: 560px; }
+.own-bg { position: absolute; inset: 0; overflow: hidden; }
+.own-bg img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transform: translateX(16%);
+  mask-image: linear-gradient(90deg, transparent, var(--mask-show) 190px);
+}
+.own-bg::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(90deg, color-mix(in srgb, var(--canvas) 85%, transparent), transparent 58%),
+    linear-gradient(0deg, var(--canvas), transparent 34%);
+}
+.own-back { position: absolute; left: 56px; top: 96px; z-index: 2; margin: 0; }
+.own-info { position: absolute; left: 56px; bottom: 210px; width: 560px; z-index: 2; }
+.own-logo { width: 380px; max-width: 34vw; display: block; margin-bottom: 18px; filter: var(--logo-shadow); }
+.own-label { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; color: var(--accent-fg); margin-bottom: 14px; }
+.own-line { font-size: 19px; line-height: 1.45; color: var(--text); margin: 0 0 22px; max-width: 340px; }
+.own-acts { display: flex; align-items: center; gap: 10px; }
+.own-go { min-width: 160px; justify-content: center; padding: 0 24px; white-space: nowrap; }
+.own-go:disabled { cursor: default; }
+.own-go small { font-size: 14px; font-weight: 600; opacity: 0.7; }
+.own-view { width: auto; flex: none; white-space: nowrap; padding: 0 22px; font-size: 16px; }
+.own-acts .inv-open { width: auto; }
+.own-prog {
+  position: relative;
+  width: 330px;
+  height: 48px;
+  border-radius: var(--radius-button);
+  background: var(--ghost-fill);
+  backdrop-filter: blur(var(--blur-ghost));
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 18px;
+  font-weight: 600;
+  color: var(--text-on-media);
+  white-space: nowrap;
+}
+.own-prog u { position: absolute; left: 0; top: 0; bottom: 0; background: color-mix(in srgb, var(--accent) 33%, transparent); transition: width var(--t-fast) linear; }
+.own-prog span { position: relative; }
+.own-prog span + span { font-size: 14px; color: var(--text); }
+.own-note { height: 20px; margin-top: 12px; font-size: 14px; color: var(--text-secondary); white-space: nowrap; }
+.hero .own-note { position: absolute; }
+
+.own-faces,
+.own-shots { position: absolute; left: 56px; right: 56px; bottom: 44px; display: grid; z-index: 2; }
+.own-faces { grid-template-columns: repeat(13, 1fr); gap: 10px; }
+.own-faces img { width: 100%; display: block; border-radius: var(--radius-tile); background: var(--cover-bg); }
+.own-shots { grid-template-columns: repeat(4, 1fr); gap: 14px; }
+.own-shots img { width: 100%; height: 17vh; object-fit: cover; display: block; border-radius: var(--radius-card); }
+
+/* The store's front: one of the hero's slides. The store's bar lies over the last 92px of it. */
+.own-front { position: absolute; inset: 0; opacity: 0; transition: opacity var(--t-hero) ease; }
+.own-front.on { opacity: 1; }
+.own-front .own-shots { bottom: 112px; }
+.own-front .own-info { bottom: calc(17vh + 146px); }
+.st-hero.own-on .st-dots { bottom: calc(17vh + 130px); }
+.st-hero.own-on .st-dots button:not(.on) { background: color-mix(in srgb, var(--text-on-media) 45%, transparent); }
+
+@media (max-height: 700px) {
+  .own-shots { display: none; }
+  .own-front .own-info,
+  .st-hero.own-on .st-dots { bottom: 124px; }
+  .own-page .own-info { bottom: 140px; }
+}
+@media (max-width: 1100px) {
+  .own-logo { max-width: 28vw; }
+  .own-line { max-width: 270px; font-size: 17px; }
+}
+
+/* Search results: a game grapple installs itself. */
+.own-found { grid-column: span 1; }
+.own-found .st-pr { color: var(--accent-fg); }

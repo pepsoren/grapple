@@ -195,7 +195,6 @@ impl World {
         std::fs::create_dir_all(&heroic).unwrap();
         let auth = EpicAuth::new(EpicApi { oauth_base: "http://127.0.0.1:9".into(), ..EpicApi::default() }, home.join("none.json")).unwrap();
         let mut c = Config::new(home.join("grapple/downloads.db"), heroic.join("legendary"), heroic, None, home, Arc::new(auth)).unwrap();
-        assert!(c.games.is_empty(), "nothing is offered before it is published");
         let free = self.free.clone();
         c.engine.free_space = Arc::new(move |_| Ok(Space { free: free.load(Ordering::SeqCst), total: 1 << 40 }));
         c.first_update_check = Duration::from_secs(3600);

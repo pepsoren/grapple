@@ -3,7 +3,7 @@
 import type { DlSettings, DlSnapshot, InstallPlan } from './download-types'
 import type {
   AccountsInfo, ArtKind, Detected, Game, GameFiles, GameId, GameSettings, InvitesSnapshot, LaunchEvent, LaunchStarted, LibraryInfo,
-  LibraryStats, ManualDraft, PadInfo, PadNav, PadStateDto, PlatformInfo, PlayOutcome, PlayStats, ProtonsInfo, SendResult, Settings,
+  GameLink, LibraryStats, ManualDraft, OwnGame, PadInfo, PadNav, PadStateDto, PlatformInfo, PlayOutcome, PlayStats, ProtonsInfo, SendResult, Settings,
   StorageInfo, TetherSnapshot,
 } from './types'
 
@@ -34,6 +34,7 @@ export async function listen<T>(event: string, cb: (payload: T) => void): Promis
 
 export const api = {
   listGames: () => call<Game[]>('list_games'),
+  grappleGames: () => call<OwnGame[]>('grapple_games'),
   gameStats: (id: GameId) => call<PlayStats>('game_stats', { id }),
   libraryStats: () => call<LibraryStats>('library_stats'),
   launch: (id: GameId) => call<void>('launch', { id }),
@@ -135,6 +136,7 @@ export const events = {
   controllerState: (cb: (s: PadStateDto) => void) => listen<PadStateDto>('controller-state', cb),
   padNav: (cb: (n: PadNav) => void) => listen<PadNav>('pad-nav', cb),
   gamesChanged: (cb: () => void) => listen<null>('games-changed', cb),
+  gameLink: (cb: (l: GameLink) => void) => listen<GameLink>('game-link', cb),
   launchEvent: (cb: (e: LaunchEvent) => void) => listen<LaunchEvent>('launch-event', cb),
   launchStarted: (cb: (e: LaunchStarted) => void) => listen<LaunchStarted>('launch-started', cb),
   tetherChanged: (cb: (s: TetherSnapshot) => void) => listen<TetherSnapshot>('tether-changed', cb),

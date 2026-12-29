@@ -27,4 +27,7 @@ Figtree, by The Figtree Project Authors, under the SIL Open Font License 1.1 (sh
 - The grapple and tether names and logos (`brand/`, `app/src-tauri/icons/`, `app/ui/src/assets/tether/`) belong to
   their owner. The GPL covers the code, not the right to use them as your own branding.
 - Game names, art and store data belong to their publishers. grapple shows them from the stores' own files and
-  servers on the user's machine; none are included in this repository.
+  servers on the user's machine; none are included in this repository, except those of Desiri.
+- **Desiri**: its name, logo and pictures (`app/src-tauri/own-art/desiri/`, `app/ui/src/assets/desiri/`) belong to
+  the owner of the game. They are here so grapple can show it, and are not covered by the GPL. The game itself is not
+  part of this repository.

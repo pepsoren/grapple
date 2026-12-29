@@ -4,9 +4,16 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { storeApi, type StoreFilters } from '../../lib/store-api'
 import { loadFront, loadTier, showHiddenNew, startStore, storeData, toggleWishlist, updateStoreSettings, useStoreData } from '../../lib/store-data'
 import { advantage, bestDiscount, currencyLabel, money, priceOn, storeName, tierLabel, tiersFor } from '../../lib/store-format'
-import { openStoreGame, openStoreSettings, openWishlist, storeSearch, useStoreSearch } from '../../lib/store-nav'
+import { openOwnGame, openStoreGame, openStoreSettings, openWishlist, storeSearch, useStoreSearch } from '../../lib/store-nav'
 import type { StoreFront, StoreGame, StoreKind } from '../../lib/store-types'
+import { fuzzy } from '../../lib/format'
+import { artUrl } from '../../lib/ipc'
+import { asButton } from '../../lib/keys'
+import { useOwn } from '../../lib/own'
+import { ownPage } from '../../lib/own-pages'
+import type { OwnGame } from '../../lib/types'
 import { SearchIcon } from '../Icons'
+import { OwnSlide } from '../Own'
 import { Pop } from './Pop'
 import { Card, Cheaper, Heart, Img, Like, Price, Unreachable, coverArt, headerArt, heroArt, openProps } from './parts'
 import '../../styles/store-page.css'
@@ -15,26 +22,27 @@ const HERO_MS = 9000
 /** Off-screen rows keep their measured height (content-visibility), so the scrollbar does not jump. */
 const H = (px: number) => ({ containIntrinsicSize: `auto ${px}px` })
 
-function Hero({ games }: { games: StoreGame[] }) {
-  const list = useMemo(() => games.slice(0, 5), [games])
+/** Grapple's own games first, then the store's. */
+function Hero({ games, own }: { games: StoreGame[]; own: OwnGame[] }) {
+  const list = useMemo(() => games.slice(0, 5 - own.length), [games, own.length])
   const [i, setI] = useState(0)
-  const n = list.length
+  const n = own.length + list.length
   const idx = n ? i % n : 0
   useEffect(() => {
     if (n < 2) return
     const t = setTimeout(() => setI((x) => (x + 1) % n), HERO_MS)
     return () => clearTimeout(t)
   }, [i, n])
-  const g = list[idx]
-  if (!g) return <section className="st-hero" />
-  const stores = g.prices.map((p) => p.store)
+  const g = list[idx - own.length]
+  const stores = g?.prices.map((p) => p.store) ?? []
   return (
-    <section className="st-hero">
+    <section className={`st-hero${idx < own.length ? ' own-on' : ''}`}>
       {list.map((x, k) => (
-        <div key={x.key} className={`st-slide${k === idx ? ' on' : ''}`}><Img src={heroArt(x.art)} eager={k === 0} /></div>
+        <div key={x.key} className={`st-slide${k === idx - own.length ? ' on' : ''}`}><Img src={heroArt(x.art)} eager={k === 0} /></div>
       ))}
       <div className="st-shade" />
-      <div className="st-hinfo" key={g.key}>
+      {own.map((o, k) => <OwnSlide key={o.id} id={o.id} on={k === idx} />)}
+      {g && <div className="st-hinfo" key={g.key}>
         <span className="st-kicker">{g.similar.length ? 'Picked for you' : 'Featured'}</span>
         <div className="st-htitle">{g.name}</div>
         <Like similar={g.similar} />
@@ -47,10 +55,10 @@ function Hero({ games }: { games: StoreGame[] }) {
           <button className="btn play" onClick={() => openStoreGame(g.key)}>View game</button>
           <button className="st-ghost" onClick={() => void toggleWishlist(g)}><Heart on={g.wishlisted} />Wishlist</button>
         </div>
-      </div>
+      </div>}
       {n > 1 && (
         <div className="st-dots">
-          {list.map((x, k) => <button key={x.key} className={k === idx ? 'on' : ''} aria-label={x.name} onClick={() => setI(k)} />)}
+          {[...own, ...list].map((x, k) => <button key={x.name} className={k === idx ? 'on' : ''} aria-label={x.name} onClick={() => setI(k)} />)}
         </div>
       )}
     </section>
@@ -361,6 +369,9 @@ function Results({ q, filters }: { q: string; filters: StoreFilters }) {
   const [again, setAgain] = useState(0)
   const settings = useStoreData((s) => s.settings)
   const seq = useRef(0)
+  // Not in any other store: grapple's own games are looked through here.
+  const own = useOwn((s) => s.games)
+  const found = q.trim() ? own.filter((o) => ownPage(o.id) && fuzzy(o.name, q.trim()).score >= 900) : []
   const key = JSON.stringify([q, filters, settings?.stores, settings?.hideAdult, settings?.displayCurrency])
   useEffect(() => {
     const mine = ++seq.current
@@ -377,8 +388,17 @@ function Results({ q, filters }: { q: string; filters: StoreFilters }) {
       <div className="st-rh"><h3>{q.trim() ? 'Results' : (filters.genre ?? 'Games')}</h3></div>
       {failed && <Unreachable retry={() => { setFailed(false); setAgain((n) => n + 1) }} />}
       {!games && !failed && <div className="st-note">Searching…</div>}
-      {games && !games.length && <div className="st-note">Nothing found.</div>}
-      <div className="st-rgrid">{(games ?? []).map((g) => <Card key={g.key} g={g} />)}</div>
+      {games && !games.length && !found.length && <div className="st-note">Nothing found.</div>}
+      <div className="st-rgrid">
+        {found.map((o) => (
+          <div key={o.id} className="st-card own-found" {...asButton(() => openOwnGame(o.id))}>
+            <div className="st-cv"><Img src={artUrl(o, 'cover')} /></div>
+            <div className="st-t">{o.name}</div>
+            <div className="st-pr">Grapple Original</div>
+          </div>
+        ))}
+        {(games ?? []).map((g) => <Card key={g.key} g={g} />)}
+      </div>
     </section>
   )
 }
@@ -386,6 +406,8 @@ function Results({ q, filters }: { q: string; filters: StoreFilters }) {
 export function Front() {
   const front = useStoreData((s) => s.front)
   const failed = useStoreData((s) => s.failed)
+  const offered = useOwn((s) => s.games)
+  const own = useMemo(() => offered.filter((o) => ownPage(o.id)), [offered])
   const q = useStoreSearch((s) => s.q)
   const filters = useStoreSearch((s) => s.filters)
   const setQ = (q: string) => storeSearch.set({ q })
@@ -400,10 +422,18 @@ export function Front() {
     const hero = top.current?.querySelector('.st-hero') as HTMLElement | null
     if (sc && hero) sc.scrollTo({ top: Math.max(sc.scrollTop, hero.offsetHeight - 164), behavior: 'smooth' })
   }, [searching])
-  if (!front) return failed ? <Unreachable retry={() => { storeData.set({ failed: false }); void loadFront() }} /> : null
+  // The other stores may be out of reach: grapple's own games are there anyway.
+  if (!front) {
+    return (
+      <>
+        {own.length > 0 && <Hero games={[]} own={own} />}
+        {failed && <Unreachable retry={() => { storeData.set({ failed: false }); void loadFront() }} />}
+      </>
+    )
+  }
   return (
     <div ref={top}>
-      <Hero games={front.featured} />
+      <Hero games={front.featured} own={own} />
       <Bar front={front} q={q} setQ={setQ} filters={filters} setFilters={setFilters} />
       {searching ? <Results q={q} filters={filters} /> : (
         <>

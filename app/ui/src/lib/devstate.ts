@@ -1,7 +1,7 @@
 // Dev-only (imported under import.meta.env.DEV, so it is not in release builds): ?state=<name> puts the UI in a
 // state for headless screenshots: collection, collection-game, drawer, palette, launching, playing, downloads,
 // downloads-empty, download-settings, install (&game=<id>), settings (&section=<id>), game-settings (&game=<id>&tab=<tab>),
-// menu; &scale=<percent> sets the interface size, &gamemenu=<id> opens a game's right-click menu at 600,300.
+// menu, store, own (grapple's own game; &own=install|installing|paused|error|update|play), home (&game=<id>); &scale=<percent> sets the interface size, &gamemenu=<id> opens a game's right-click menu at 600,300.
 import { gamesStore, select } from './games'
 import { handleLaunchEvent, sessionStore } from './session'
 import { openGameSheet, openPalette, openSettings, setDrawer, uiStore, type GameSheetTab, type SettingsSection } from './ui'
@@ -15,6 +15,9 @@ export function applyDevState() {
     if (!ready()) return
     clearInterval(t)
     const id = (new URLSearchParams(location.search).get('game')) ?? 'steam:730'
+    if (state === 'store') uiStore.set({ route: 'store' })
+    if (state === 'own') void import('./store-nav').then((m) => m.openOwnGame('grapple:desiri'))
+    if (state === 'home') select(id)
     if (state === 'collection') uiStore.set({ route: 'collection' })
     if (state === 'collection-game') { uiStore.set({ route: 'collection' }); void import('../components/Collection').then(() => (window as unknown as { __pick?: (i: string) => void }).__pick?.(id)) }
     if (state === 'drawer') { select(id); setDrawer(true) }

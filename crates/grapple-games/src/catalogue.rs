@@ -18,8 +18,14 @@ pub struct CatalogueGame {
     pub keys: &'static [&'static str],
 }
 
-/// Desiri's keys and address are filled in when it is first published. A game without them is not offered.
-const GAMES: &[CatalogueGame] = &[CatalogueGame { slug: "desiri", name: "Desiri", folder: "Desiri", list_url: "", keys: &[] }];
+/// A game without an address or keys is not offered.
+const GAMES: &[CatalogueGame] = &[CatalogueGame {
+    slug: "desiri",
+    name: "Desiri",
+    folder: "Desiri",
+    list_url: "https://github.com/pepsoren/desiri/releases/latest/download/desiri.json",
+    keys: &["E5vPkEpvTbWMlSlGXNrpgof8aIwBaES4SsDTOZw20Qk=", "p7f/2APISEwpyrbShGy6egGl/cjUqvktbd8/Nc5nI0w="],
+}];
 
 /// The games that can be installed.
 pub fn games() -> impl Iterator<Item = &'static CatalogueGame> {

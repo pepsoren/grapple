@@ -1,7 +1,7 @@
 // Browser-only stand-in for the downloads commands (vite dev, screenshots): the mockup's queue (Rust, Fall Guys,
 // Valheim, ARK, Big Walk, Uncrashed, Brawlhalla) that moves on its own, like app/src-tauri/src/backend/mock_downloads.rs.
 // MOCK: nothing here downloads or touches a store.
-import type { DlItem, DlSettings, DlSnapshot, InstallPlan } from './download-types'
+import type { DlItem, DlSettings, DlSnapshot, DlStore, InstallPlan } from './download-types'
 
 type Emit = (event: string, payload: unknown) => void
 const GB = 1e9
@@ -10,7 +10,7 @@ const art = (id: string) => {
   return { hero: `/@dev-art/${e}/hero?v=1`, header: `/@dev-art/${e}/header?v=1`, cover: `/@dev-art/${e}/cover?v=1` }
 }
 
-function item(game: string, name: string, store: 'steam' | 'epic', kind: 'install' | 'update', total: number | null, dir: string, position: number, base = 40): DlItem & { base: number } {
+function item(game: string, name: string, store: DlStore, kind: 'install' | 'update', total: number | null, dir: string, position: number, base = 40): DlItem & { base: number } {
   return {
     game, store, kind, state: 'queued', name, art: art(game), bytesDone: 0, bytesTotal: total == null ? null : total * GB, bytesPerSec: null,
     secondsLeft: null, speedHistory: [], targetDir: dir, position, canPause: true, canReorder: true, canCancel: true, base: base * 1e6,
@@ -31,6 +31,14 @@ let updates = [
 ]
 let done: DlItem[] = [{ ...item('steam:291550', 'Brawlhalla', 'steam', 'install', 18, '/data/SteamLibrary', 0), state: 'done' as const, bytesDone: 18 * GB, finishedAt: Math.floor(Date.now() / 1000) - 12 * 60 }]
 let pausedAll = false
+// Grapple's own game (?own=, devbackend.ts).
+const OWN = 'grapple:desiri'
+const own = new URLSearchParams(location.search).get('own')
+const storeOf = (id: string): DlStore => (id.startsWith('epic:') ? 'epic' : id.startsWith('grapple:') ? 'grapple' : 'steam')
+if (own === 'installing') { queued = [rust, ...queued]; active = { ...item(OWN, 'Desiri', 'grapple', 'install', 0.195, '/data/Games', 0, 6), state: 'downloading', bytesDone: 82e6 } }
+if (own === 'paused') queued = [{ ...item(OWN, 'Desiri', 'grapple', 'install', 0.195, '/data/Games', 1, 6), state: 'paused', bytesDone: 82e6 }, ...queued]
+if (own === 'error') updates = [{ ...item(OWN, 'Desiri', 'grapple', 'install', 0.195, '/data/Games', 6), state: 'error', error: 'Not enough space on this drive' }, ...updates]
+if (own === 'update') updates = [item(OWN, 'Desiri', 'grapple', 'update', 0.041, '/data/Games', 6, 6), ...updates]
 let settings: DlSettings = {
   speedLimitBytes: 0, connections: 8, autoUpdate: true, updateOnlyWhenIdle: true, pauseWhilePlaying: true, notifyReady: true,
   steamDefaultDir: '/data/SteamLibrary', epicDefaultDir: '/data/Games', steamBridge: true,
@@ -74,6 +82,7 @@ export function startDownloadMock(e: Emit) {
     active.secondsLeft = Math.round((total - active.bytesDone) / sp)
     if (active.bytesDone >= total) {
       done = [{ ...strip(active), state: 'done' as const, bytesDone: total, bytesPerSec: null, finishedAt: Math.floor(Date.now() / 1000) }, ...done].slice(0, 10)
+      if (active.game === OWN) emit('own-installed', true)
       active = undefined
       promote()
       emit('games-changed', null)
@@ -84,11 +93,12 @@ export function startDownloadMock(e: Emit) {
 
 export function plan(game: string): InstallPlan {
   const epic = game.startsWith('epic:')
-  const sz = game === 'steam:252490' ? 37.6 : game === 'epic:fallguys' ? 4.1 : 2 + (game.length % 7) * 3.3
+  const grapple = game === OWN
+  const sz = grapple ? 0.51 : game === 'steam:252490' ? 37.6 : game === 'epic:fallguys' ? 4.1 : 2 + (game.length % 7) * 3.3
   const t = (path: string, label: string, free: number, total: number, isDefault: boolean) => ({ path, label, freeBytes: free * GB, totalBytes: total * GB, enough: free >= sz + 1, isDefault })
   return {
-    game, store: epic ? 'epic' : 'steam', sizeBytes: sz * GB,
-    targets: epic
+    game, store: storeOf(game), sizeBytes: sz * GB,
+    targets: epic || grapple
       ? [t('~/Games/Heroic', 'Home drive', 2.4, 120, false), t('/data/Games', 'Data drive', 553, 780, true)]
       : [t('~/.local/share/Steam', 'Home drive', 2.4, 120, false), t('/data/SteamLibrary', 'Data drive', 553, 780, true)],
     protons: epic ? [{ name: 'GE-Proton (latest)', isDefault: true }, { name: 'GE-Proton10-25', isDefault: false }, { name: 'Proton 9.0 (Beta)', isDefault: false }] : undefined,
@@ -103,7 +113,7 @@ export function downloadsInvoke(cmd: string, args: Record<string, unknown>, name
     case 'install_plan': return plan(g)
     case 'install_start': {
       if (active?.game === g || queued.some((x) => x.game === g)) throw 'already in the queue'
-      queued.push(item(g, nameOf(g), g.startsWith('epic:') ? 'epic' : 'steam', 'install', 6.5, String(args.targetDir), queued.length + 1, 60))
+      queued.push(item(g, nameOf(g), storeOf(g), 'install', g === OWN ? 0.195 : 6.5, String(args.targetDir), queued.length + 1, g === OWN ? 12 : 60))
       promote(); changed(); return
     }
     case 'download_pause':
@@ -130,7 +140,7 @@ export function downloadsInvoke(cmd: string, args: Record<string, unknown>, name
       pausedAll = !!args.paused
       if (active) { active.state = pausedAll ? 'paused' : 'downloading'; if (pausedAll) { active.bytesPerSec = null; active.secondsLeft = null } }
       changed(); return
-    case 'uninstall_game': return
+    case 'uninstall_game': if (g === OWN) emit('own-installed', false); return
     case 'download_settings_get': return { ...settings, choices }
     case 'download_settings_set': settings = { ...(args.settings as DlSettings), steamBridge: settings.steamBridge }; changed(); return { ...settings, choices }
     case 'steam_bridge_set': {

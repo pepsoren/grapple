@@ -21,6 +21,8 @@ mod games;
 mod manual_games;
 mod notify;
 #[cfg(feature = "real")]
+mod own_art;
+#[cfg(feature = "real")]
 mod nowplaying;
 // "Nothing while I'm playing": notifications held while a game runs.
 #[cfg(feature = "real")]
