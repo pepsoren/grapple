@@ -42,12 +42,12 @@ export function TopBar({ scroller }: { scroller: React.RefObject<HTMLDivElement 
       <button className={`nav${route === 'store' ? ' on' : ''}`} onClick={() => (route === 'store' ? storeHome() : openStore())}>Store</button>
       <button className="nav dim" title="Coming later" tabIndex={-1}>Stats</button>
       <button className="search" onClick={() => openPalette()} disabled={!loaded}>
-        <SearchIcon />Type to find a game<Hint action="search" keyText="/" />
+        <SearchIcon /><span>Type to find a game</span><Hint action="search" keyText="/" />
       </button>
       {playing.length > 0 && (
-        <div className="fpill" title="from tether">
+        <div className="fpill" title={`${playing.length} playing, from tether`}>
           <span className="avs">{playing.slice(0, 3).map((f) => <Avatar key={f.id} f={f} />)}</span>
-          {playing.length} playing
+          {playing.length}<span className="w"> playing</span>
         </div>
       )}
       <InvitesBar />

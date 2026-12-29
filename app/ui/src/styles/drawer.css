@@ -35,7 +35,7 @@
 }
 .drawer .top .x {
   position: absolute;
-  right: 12px;
+  right: calc(12px + var(--winbtns));
   top: 12px;
   width: 36px;
   height: 36px;

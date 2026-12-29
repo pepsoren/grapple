@@ -58,10 +58,24 @@
   cursor: text;
   border: 0;
 }
+.search {
+  min-width: 0;
+  white-space: nowrap;
+}
+.search svg,
+.search .kbd {
+  flex: none;
+}
+.search span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .search .kbd {
   margin-left: auto;
 }
 .fpill {
+  flex: none;
+  white-space: nowrap;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -94,6 +108,58 @@
 }
 .me .av .dot {
   border-color: var(--panel);
+}
+
+/* Minimize, maximize, close (components/WindowButtons.tsx): on the bar's right end, above every dialog. */
+.win {
+  --winbtns: 0px;
+}
+.win.has-btns {
+  --winbtns: 116px;
+}
+.win.has-btns .bar {
+  padding-right: calc(10px + var(--winbtns));
+}
+@media (max-width: 1100px) {
+  .win.has-btns .bar {
+    gap: 16px;
+  }
+  .win.has-btns .fpill .w {
+    display: none;
+  }
+}
+.winbtns {
+  position: absolute;
+  right: 22px;
+  top: 24px;
+  z-index: 60;
+  display: flex;
+  gap: 2px;
+}
+.winbtns button {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: none;
+  color: var(--text);
+}
+.winbtns svg {
+  width: 10px;
+  height: 10px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1;
+}
+.winbtns button:hover {
+  background: var(--surface-control);
+  color: var(--text-strong);
+}
+.winbtns .close:hover {
+  background: var(--danger-solid);
+  color: var(--on-danger);
 }
 
 .join {

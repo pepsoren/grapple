@@ -345,7 +345,11 @@ pub async fn invite_settings_set(state: St<'_>, from: String) -> Res<String> {
 /// `{ os: "linux" | "windows" | "macos", version }`: the page hides the rows a system does not have.
 #[tauri::command]
 pub fn platform(app: AppHandle) -> serde_json::Value {
-    serde_json::json!({ "os": crate::system::platform(), "version": app.package_info().version.to_string() })
+    serde_json::json!({
+        "os": crate::system::platform(),
+        "version": app.package_info().version.to_string(),
+        "window_buttons": crate::system::window_buttons(|v| std::env::var(v).ok()),
+    })
 }
 
 /// "Hide grapple" when a game starts (Settings › General).

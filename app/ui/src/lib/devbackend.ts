@@ -141,7 +141,11 @@ export async function invoke(cmd: string, args: Record<string, unknown> = {}): P
     }
     case 'settings_reset': settings = { ...defaultSettings }; setTimeout(() => emit('games-changed'), 0); return settings
     case 'rescan': lastScan = Math.floor(Date.now() / 1000); emit('games-changed'); return
-    case 'platform': return { os: 'linux', version: '0.1.0' }
+    case 'platform': {
+      // ?os=windows shows what Windows gets.
+      const os = new URLSearchParams(location.search).get('os') ?? 'linux'
+      return { os, version: '0.1.0', window_buttons: os === 'windows' }
+    }
     case 'hide_main': return
     case 'library_info': {
       const count = (s: Game['store']) => ({ store: s, games: games.filter((g) => g.store === s).length, installed: games.filter((g) => g.store === s && g.installed).length })

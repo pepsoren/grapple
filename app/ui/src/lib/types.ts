@@ -213,6 +213,7 @@ export interface TetherSnapshot {
 export interface PlatformInfo {
   os: 'linux' | 'windows' | 'macos'
   version: string
+  window_buttons: boolean
 }
 
 export interface LibraryInfo {
@@ -278,6 +279,8 @@ export interface InviteDto {
   play: InvitePlayKind | null
   /** The library game it matched (for its art). */
   library_game: GameId | null
+  /** Something to join came with it (never what). */
+  joinable: boolean
 }
 
 export interface InvitesSnapshot {

@@ -10,11 +10,13 @@ import { GameMenu } from './components/GameMenu'
 import { InviteOpen, InvitePicker, JoinedToast } from './components/Invites'
 import { SignIn } from './components/SignIn'
 import { FriendsJoin, TopBar, goHome, goLibrary } from './components/TopBar'
+import { WindowButtons } from './components/WindowButtons'
 import { select, useGames } from './lib/games'
 import { expand, play, useSession } from './lib/session'
 import { openStore } from './lib/store-nav'
 import { closePalette, closeSettings, openPalette, openSettings, setDrawer, uiStore, useUi } from './lib/ui'
 import { startPadNav } from './lib/padnav'
+import { useWindowButtons } from './lib/platform'
 import './styles/drawer.css'
 
 const Collection = lazy(() => import('./components/Collection'))
@@ -35,6 +37,7 @@ export default function App() {
   useEffect(startPadNav, [])
   const sel = useGames((s) => s.selected)
   const gameSheet = useUi((s) => s.gameSheet !== null)
+  const buttons = useWindowButtons()
 
   // Keys on the page (the palette and the Collection handle their own while open).
   useEffect(() => {
@@ -97,7 +100,7 @@ export default function App() {
   }, [route])
 
   return (
-    <div className={`win${compact ? ' small' : ''}`}>
+    <div className={`win${compact ? ' small' : ''}${buttons && !compact ? ' has-btns' : ''}`}>
       {!compact && (
         <>
           {route === 'home' && <Home scroller={scroller} />}
@@ -147,6 +150,7 @@ export default function App() {
           <InvitePicker />
           <InviteOpen />
           <JoinedToast />
+          <WindowButtons />
           {toastMsg && <div className="toast">{toastMsg}</div>}
         </>
       )}

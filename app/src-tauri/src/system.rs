@@ -17,6 +17,22 @@ pub fn platform() -> &'static str {
     }
 }
 
+/// Does grapple's frameless window need its own minimize, maximize and close buttons? On Windows and macOS yes; on
+/// Linux unless a tiling window manager does that job.
+pub fn window_buttons(var: impl Fn(&str) -> Option<String>) -> bool {
+    if !cfg!(target_os = "linux") {
+        return true;
+    }
+    const TILING: &[&str] = &["hyprland", "sway", "i3", "niri", "river", "bspwm", "dwm", "dwl", "qtile", "awesome", "xmonad", "herbstluftwm", "leftwm", "mango"];
+    let set = |v: &str| var(v).is_some_and(|s| !s.is_empty());
+    if ["HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK", "I3SOCK", "NIRI_SOCKET"].into_iter().any(set) {
+        return false;
+    }
+    // "ubuntu:GNOME", "sway"
+    let desktop = var("XDG_CURRENT_DESKTOP").filter(|s| !s.is_empty()).or_else(|| var("XDG_SESSION_DESKTOP")).unwrap_or_default();
+    !desktop.split(':').any(|d| TILING.contains(&d.to_lowercase().as_str()))
+}
+
 /// Open a folder or file with Explorer (through the shell, see [`shell_open`]).
 #[cfg(windows)]
 pub fn open(path: &Path) -> std::io::Result<()> {
@@ -219,6 +235,17 @@ mod tests {
         assert_eq!(clear_dir(&d.join("missing")).unwrap(), 0);
         assert_eq!(dir_size(&d.join("missing")), 0);
         std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn window_buttons_except_under_a_tiling_window_manager() {
+        let on = |vars: &'static [(&str, &str)]| window_buttons(|v| vars.iter().find(|(k, _)| *k == v).map(|(_, s)| s.to_string()));
+        for desktop in ["GNOME", "ubuntu:GNOME", "KDE", "X-Cinnamon", "XFCE", ""] {
+            assert!(window_buttons(|v| (v == "XDG_CURRENT_DESKTOP").then(|| desktop.to_string())), "{desktop}");
+        }
+        assert!(!on(&[("XDG_CURRENT_DESKTOP", "Hyprland")]) && !on(&[("XDG_SESSION_DESKTOP", "i3")]));
+        assert!(!on(&[("XDG_CURRENT_DESKTOP", "GNOME"), ("HYPRLAND_INSTANCE_SIGNATURE", "x")]));
     }
 
     #[test]
