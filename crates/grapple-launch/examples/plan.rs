@@ -83,8 +83,8 @@ fn main() {
                 }
             }
         }
-        Store::Manual => {
-            eprintln!("manual games need an entry from the app's database; nothing to print here");
+        Store::Manual | Store::Grapple => {
+            eprintln!("manual and grapple games need an entry from the app's database; nothing to print here");
             std::process::exit(1);
         }
     }

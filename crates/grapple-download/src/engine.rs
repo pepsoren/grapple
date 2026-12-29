@@ -27,9 +27,10 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
-use tokio::sync::Notify;
+
+pub use grapple_core::job::{CANCEL, Control, PAUSE, Phase, Progress};
 
 pub const STATE_DIR: &str = ".grapple-download";
 pub const GB: u64 = 1024 * 1024 * 1024;
@@ -39,74 +40,6 @@ pub const GB: u64 = 1024 * 1024 * 1024;
 pub enum Kind {
     Install,
     Update,
-}
-
-/// Pause and cancel for a running job. Workers finish the chunk they have, then stop.
-#[derive(Default)]
-pub struct Control {
-    state: AtomicU8,
-    changed: Notify,
-}
-
-const RUN: u8 = 0;
-const PAUSE: u8 = 1;
-const CANCEL: u8 = 2;
-
-impl Control {
-    pub fn new() -> Arc<Control> {
-        Arc::new(Control::default())
-    }
-    pub fn pause(&self) {
-        let _ = self.state.compare_exchange(RUN, PAUSE, Ordering::SeqCst, Ordering::SeqCst);
-        self.changed.notify_waiters();
-    }
-    pub fn cancel(&self) {
-        self.state.store(CANCEL, Ordering::SeqCst);
-        self.changed.notify_waiters();
-    }
-    fn get(&self) -> u8 {
-        self.state.load(Ordering::SeqCst)
-    }
-    fn running(&self) -> bool {
-        self.get() == RUN
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Phase {
-    Starting = 0,
-    Downloading = 1,
-    Verifying = 2,
-    Installing = 3,
-}
-
-/// Live numbers of a running job (read by the queue's ticker).
-#[derive(Default)]
-pub struct Progress {
-    /// Download bytes of finished chunks (what "x of y GB downloaded" shows).
-    pub done: AtomicU64,
-    pub total: AtomicU64,
-    /// Every byte received, including retries (for the speed).
-    pub network: AtomicU64,
-    phase: AtomicU8,
-}
-
-impl Progress {
-    pub fn new() -> Arc<Progress> {
-        Arc::new(Progress::default())
-    }
-    pub fn phase(&self) -> Phase {
-        match self.phase.load(Ordering::Relaxed) {
-            1 => Phase::Downloading,
-            2 => Phase::Verifying,
-            3 => Phase::Installing,
-            _ => Phase::Starting,
-        }
-    }
-    fn set_phase(&self, p: Phase) {
-        self.phase.store(p as u8, Ordering::Relaxed);
-    }
 }
 
 #[derive(Clone)]
@@ -645,7 +578,7 @@ async fn download(
         }
         let next = tokio::select! {
             r = inflight.next() => r,
-            _ = control.changed.notified(), if control.get() != CANCEL => continue,
+            _ = control.changed(), if control.get() != CANCEL => continue,
         };
         if control.get() == CANCEL {
             break;

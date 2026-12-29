@@ -10,15 +10,21 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 rusqlite = { version = "0.40", features = ["bundled"] }
+# Waiting only (src/job.rs, src/ratelimit.rs).
+tokio = { workspace = true, features = ["sync", "time"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 
 # The database path on Linux (src/db.rs); Windows uses src/dirs.rs.
 [target.'cfg(not(windows))'.dependencies]
 directories = "6"
 
-# The registry (src/winreg.rs).
+# Links, free space, positional writes (src/fsutil.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# The registry (src/winreg.rs) and drives (src/fsutil.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Registry"] }
 
 [dev-dependencies]
 tempfile = "3"

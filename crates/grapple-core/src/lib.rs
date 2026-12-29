@@ -3,8 +3,11 @@
 pub mod db;
 pub mod dirs;
 pub mod egl;
+pub mod fsutil;
+pub mod job;
 pub mod model;
 pub mod names;
+pub mod ratelimit;
 pub mod winreg;
 
 pub use db::Db;

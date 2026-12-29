@@ -203,7 +203,7 @@ fn windows_supported(entry: &ManualEntry, kind: ManualKind) -> Result<()> {
 
 /// `[gamemoderun] mangohud <program>` for programs that run without Wine (`gamemoderun` only where there is no
 /// `gamemoded` to register the game with, see [`crate::gamemode`]).
-fn wrap_native(argv: &mut Vec<String>, gamemode: crate::gamemode::Via, mangohud: Option<PathBuf>, want_mangohud: bool, notes: &mut Vec<String>) {
+pub(crate) fn wrap_native(argv: &mut Vec<String>, gamemode: crate::gamemode::Via, mangohud: Option<PathBuf>, want_mangohud: bool, notes: &mut Vec<String>) {
     if let crate::gamemode::Via::Wrap(g) = gamemode {
         argv.push(g.to_string_lossy().into_owned());
     }

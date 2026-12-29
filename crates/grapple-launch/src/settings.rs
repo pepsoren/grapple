@@ -77,6 +77,11 @@ pub struct LaunchSettings {
     /// Proton used by Windows programs without their own `proton` (default: Heroic's configured default).
     pub default_proton: Option<PathBuf>,
 
+    /// Opens the link to a game grapple published itself (None: such games start without one).
+    pub grapple_link: Option<crate::grapple_game::LinkOpener>,
+    /// Extra arguments for such games (trying a build out).
+    pub grapple_args: HashMap<GameId, Vec<String>>,
+
     /// How often `/proc` is polled (idle). Tracked games are polled at most every 2 s.
     pub poll_interval: Duration,
     pub proc: ProcFs,
@@ -108,6 +113,8 @@ impl Default for LaunchSettings {
             eos_overlay_dir: None,
             manual: HashMap::new(),
             default_proton: None,
+            grapple_link: None,
+            grapple_args: HashMap::new(),
             poll_interval: Duration::from_secs(5),
             proc: ProcFs::default(),
             log_dir: paths::log_dir(),

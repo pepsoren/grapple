@@ -11,9 +11,11 @@ pub enum Store {
     Steam,
     Epic,
     Manual,
+    /// A game grapple installs and updates itself (grapple-games).
+    Grapple,
 }
 
-/// Stable id: `steam:<appid>`, `epic:<app_name>`, `manual:<uuid>`.
+/// Stable id: `steam:<appid>`, `epic:<app_name>`, `manual:<uuid>`, `grapple:<slug>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct GameId(pub String);
@@ -24,11 +26,12 @@ impl GameId {
             Store::Steam => "steam",
             Store::Epic => "epic",
             Store::Manual => "manual",
+            Store::Grapple => "grapple",
         };
         GameId(format!("{prefix}:{store_id}"))
     }
 
-    /// The part after the colon (Steam appid, Epic app_name, manual uuid).
+    /// The part after the colon (Steam appid, Epic app_name, manual uuid, grapple slug).
     pub fn store_id(&self) -> &str {
         self.0.split_once(':').map_or(&self.0, |(_, id)| id)
     }

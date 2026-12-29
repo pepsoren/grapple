@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 grapple-core.workspace = true
+grapple-games.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

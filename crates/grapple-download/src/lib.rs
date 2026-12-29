@@ -8,16 +8,16 @@
 //! * [`queue`] is the one list of both, kept in its own SQLite file (`downloads.db`), and [`service`] is what the
 //!   app holds.
 
+pub use grapple_core::{fsutil, ratelimit};
+
 pub mod chunk;
 pub mod engine;
 pub mod eos_overlay;
 pub mod epic;
 pub mod error;
-pub mod fsutil;
 pub mod legendary;
 pub mod manifest;
 pub mod queue;
-pub mod ratelimit;
 pub mod service;
 pub mod steam_bridge;
 pub mod steam_watch;

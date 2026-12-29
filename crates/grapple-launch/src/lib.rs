@@ -2,7 +2,7 @@
 //!
 //! * [`Launcher`] is the entry point the app uses (`launch`, `stop`, `running`, `spawn_watcher`).
 //! * [`LaunchStrategy`] is how one store starts a game: [`steam::SteamStrategy`], [`epic::EpicStrategy`],
-//!   [`manual::ManualStrategy`]. They only start things; tracking is shared (`proc`, this file).
+//!   [`manual::ManualStrategy`], [`grapple_game::GrappleStrategy`]. They only start things; tracking is shared (`proc`, this file).
 //! * Games are recognised by markers in their processes' environments (`SteamAppId`, `GRAPPLE_GAME`,
 //!   `HEROIC_APP_NAME`) or, for games Grapple spawned, by position in the process tree. `/proc` is the only source.
 //!   On Windows the markers come from where a process's executable is instead ([`winproc`]).
@@ -15,6 +15,7 @@ pub mod epic;
 pub mod epic_auth;
 pub mod error;
 pub mod gamemode;
+pub mod grapple_game;
 pub mod heroic;
 pub mod legendary;
 pub mod manual;
@@ -202,6 +203,7 @@ impl Launcher {
             Store::Steam => Arc::new(steam::SteamStrategy::new(settings.steam.clone())),
             Store::Epic => Arc::new(epic::EpicStrategy::new((*settings).clone())),
             Store::Manual => Arc::new(manual::ManualStrategy::new((*settings).clone())),
+            Store::Grapple => Arc::new(grapple_game::GrappleStrategy::new((*settings).clone())),
         }
     }
 

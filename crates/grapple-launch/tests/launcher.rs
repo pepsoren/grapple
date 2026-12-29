@@ -747,3 +747,84 @@ async fn a_launch_stops_a_background_download() {
     launcher.stop(&g.id).await.unwrap();
     next_matching(&mut rx, 10, |e| matches!(e, LaunchEvent::Exited { .. })).await;
 }
+
+// ---------------------------------------------------------------- grapple's own games
+
+/// An installed build whose program is this script.
+fn grapple_game(dir: &Path, script: &str) -> Game {
+    use grapple_games::installed::Current;
+    let root = dir.join("games").join("Desiri");
+    let build = root.join("builds").join("0.1.7");
+    std::fs::create_dir_all(&build).unwrap();
+    write_script(&build.join("Desiri.x86_64"), script);
+    let c = Current { v: 1, game: "desiri".into(), build: "0.1.7".into(), seq: 7, start: "Desiri.x86_64".into(), folder: "0.1.7".into(), size: 1 };
+    std::fs::write(root.join("current.json"), serde_json::to_vec(&c).unwrap()).unwrap();
+    Game { install_dir: Some(root), ..game(Store::Grapple, "desiri") }
+}
+
+fn write_script(p: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(p, body).unwrap();
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[tokio::test]
+async fn a_grapple_game_starts_with_its_link() {
+    use grapple_games::link::{FromGame, Limits, Link, ToGame};
+    let tmp = tempfile::tempdir().unwrap();
+    // The game's side of the link in bash: say hello, keep the answer, say ready, run on.
+    let g = grapple_game(
+        tmp.path(),
+        r#"#!/usr/bin/env bash
+exec 3<>"/dev/tcp/${GRAPPLE_LINK%:*}/${GRAPPLE_LINK#*:}"
+printf '{"t":"hello","v":1,"key":"%s","build":"0.1.7"}\n' "$GRAPPLE_LINK_KEY" >&3
+read -r answer <&3
+echo "$answer $*" > answer.txt
+printf '{"t":"ready"}\n' >&3
+exec sleep 30
+"#,
+    );
+    let (tx, mut links) = mpsc::unbounded_channel();
+    let settings = LaunchSettings {
+        grapple_link: Some(grapple_launch::grapple_game::LinkOpener::new(move |id| {
+            let link = Link::open(ToGame::Welcome { v: 1, me: None, lang: "en".into(), join: Some("code-1".into()) }, Limits::default())?;
+            let env = link.env().clone();
+            let _ = tx.send((id.clone(), link));
+            Ok(env)
+        })),
+        grapple_args: [(g.id.clone(), vec!["--windowed".to_string()])].into(),
+        ..base_settings(tmp.path())
+    };
+    // What could be printed does not carry the key.
+    let plan = grapple_launch::grapple_game::GrappleStrategy::new(settings.clone()).plan(&g).unwrap();
+    assert!(plan.env.keys().all(|k| !k.starts_with("GRAPPLE_LINK")));
+
+    let sink = Arc::new(MemorySink::default());
+    let l = Launcher::with_sink(sink, settings);
+    let (ev, mut rx) = mpsc::channel(64);
+    l.launch(&g, ev).await.unwrap();
+    let (id, mut link) = links.recv().await.unwrap();
+    assert_eq!(id, g.id);
+    let soon = Duration::from_secs(5);
+    assert_eq!(tokio::time::timeout(soon, link.events.recv()).await.unwrap(), Some(FromGame::Connected { build: "0.1.7".into() }));
+    assert_eq!(tokio::time::timeout(soon, link.events.recv()).await.unwrap(), Some(FromGame::Ready));
+    let answer = std::fs::read_to_string(g.install_dir.as_ref().unwrap().join("builds/0.1.7/answer.txt")).unwrap();
+    assert_eq!(answer.trim(), r#"{"t":"welcome","v":1,"me":null,"lang":"en","join":"code-1"} --windowed"#);
+    assert_eq!(l.running().iter().map(|r| &r.0).collect::<Vec<_>>(), [&g.id]);
+
+    l.stop(&g.id).await.unwrap();
+    next_matching(&mut rx, 10, |e| matches!(e, LaunchEvent::Exited { .. })).await;
+    assert_eq!(tokio::time::timeout(soon, link.events.recv()).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_grapple_game_that_is_not_whole_does_not_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let g = grapple_game(tmp.path(), "#!/bin/sh\nexec sleep 30\n");
+    let s = grapple_launch::grapple_game::GrappleStrategy::new(base_settings(tmp.path()));
+    assert!(s.plan(&g).is_ok());
+    assert!(matches!(s.plan(&Game { id: GameId::new(Store::Grapple, "other"), ..g.clone() }), Err(LaunchError::Config(_))));
+    assert!(matches!(s.plan(&Game { install_dir: None, ..g.clone() }), Err(LaunchError::Missing { .. })));
+    std::fs::remove_file(g.install_dir.as_ref().unwrap().join("builds/0.1.7/Desiri.x86_64")).unwrap();
+    assert!(matches!(s.plan(&g), Err(LaunchError::Missing { .. })));
+}

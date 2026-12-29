@@ -213,6 +213,7 @@ impl Settings {
             Store::Steam => "steam",
             Store::Epic => "epic",
             Store::Manual => "manual",
+            Store::Grapple => "grapple",
         };
         self.hidden_games.iter().any(|h| h == id) || self.hidden_stores.iter().any(|s| s == store_name) || (!self.show_uninstalled && !installed)
     }

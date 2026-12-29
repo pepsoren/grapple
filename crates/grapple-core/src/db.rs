@@ -114,7 +114,7 @@ impl Db {
     }
 
     /// Store a scan result. Games missing from `games` are removed from the cache, except manual games
-    /// (user data: removed only by [`Db::remove_game`]). Favourites and sessions are never touched.
+    /// (user data) and grapple's own games (no scan finds them): only [`Db::remove_game`] removes those. Favourites and sessions are never touched.
     pub fn replace_games(&self, games: &[Game]) -> Result<()> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
@@ -131,7 +131,7 @@ impl Db {
                 seen.execute(params![g.id.0])?;
             }
         }
-        tx.execute("DELETE FROM games WHERE store != 'manual' AND id NOT IN (SELECT id FROM scan_seen)", [])?;
+        tx.execute("DELETE FROM games WHERE store NOT IN ('manual', 'grapple') AND id NOT IN (SELECT id FROM scan_seen)", [])?;
         tx.execute("DELETE FROM scan_seen", [])?;
         tx.commit()?;
         Ok(())
@@ -465,7 +465,8 @@ mod tests {
         let a = game(Store::Steam, "1", "A");
         let b = game(Store::Steam, "2", "B");
         let m = game(Store::Manual, "uuid-1", "Mine");
-        db.replace_games(&[a.clone(), b.clone(), m.clone()]).unwrap();
+        let o = game(Store::Grapple, "desiri", "Ours");
+        db.replace_games(&[a.clone(), b.clone(), m.clone(), o.clone()]).unwrap();
         db.set_favourite(&b.id, true).unwrap();
         let s = db.start_session(&b.id, 1000, SessionSource::Grapple).unwrap();
         db.end_session(s, 2000).unwrap();
@@ -475,15 +476,17 @@ mod tests {
         db.replace_games(&[a2.clone()]).unwrap();
 
         let ids: Vec<_> = db.games().unwrap().into_iter().map(|g| g.id.0).collect();
-        assert_eq!(ids, vec!["steam:1".to_string(), "manual:uuid-1".to_string()]);
+        assert_eq!(ids, vec!["steam:1".to_string(), "manual:uuid-1".to_string(), "grapple:desiri".to_string()]);
         assert_eq!(db.games().unwrap()[0].name, "A renamed");
         assert_eq!(db.favourites().unwrap(), vec![b.id.clone()]);
         assert_eq!(db.stats_in(&b.id, 0, 3000, &utc()).unwrap().sessions, 1);
 
         db.remove_game(&m.id).unwrap();
-        assert_eq!(db.games().unwrap().len(), 1);
-        // Scan again with an empty list: nothing left to keep.
+        assert_eq!(db.games().unwrap().len(), 2);
+        // Scan again with an empty list: only grapple's own game stays, until it is removed.
         db.replace_games(&[]).unwrap();
+        assert_eq!(db.games().unwrap(), vec![o.clone()]);
+        db.remove_game(&o.id).unwrap();
         assert!(db.games().unwrap().is_empty());
     }
 

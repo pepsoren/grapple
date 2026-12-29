@@ -54,13 +54,13 @@ pub fn game_folder(dir: &str, windows_dir: &str) -> bool {
     depth(&d) >= 2 && !(d == w || d.starts_with(&format!("{w}\\")))
 }
 
-/// Who owns which paths: installed Steam and Epic games by folder, hand-added games by executable (or folder, see
+/// Who owns which paths: installed Steam, Epic and grapple games by folder, hand-added games by executable (or folder, see
 /// [`game_folder`]). `windows_dir` is `%SystemRoot%` (`C:\Windows`).
 pub fn owners(games: &[Game], manual: &HashMap<GameId, ManualEntry>, windows_dir: &str) -> Vec<Owner> {
     let mut out = Vec::new();
     for g in games {
         match g.store {
-            Store::Steam | Store::Epic => {
+            Store::Steam | Store::Epic | Store::Grapple => {
                 if let Some(dir) = g.install_dir.as_deref().filter(|_| g.installed) {
                     let d = dir.to_string_lossy();
                     if game_folder(&d, windows_dir) {

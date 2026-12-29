@@ -60,7 +60,7 @@ pub fn launch_maps(db: &Db, games: &[Game], manual: &[ManualGame], settings: &Se
                     maps.close_steam_per_game.insert(g.id.clone(), v);
                 }
             }
-            Store::Epic | Store::Manual => {
+            Store::Epic | Store::Manual | Store::Grapple => {
                 let s = saved.unwrap_or_default();
                 let wrappers = Wrappers {
                     gamemode: s.gamemode.unwrap_or(settings.default_gamemode),

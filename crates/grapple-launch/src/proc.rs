@@ -382,7 +382,7 @@ impl Matcher {
         match store_of(&self.game) {
             Store::Steam => p.tags.steam_app.as_deref() == Some(id),
             Store::Epic => p.tags.grapple_game.as_deref() == Some(self.game.0.as_str()) || p.tags.heroic_app.as_deref() == Some(id),
-            Store::Manual => p.tags.grapple_game.as_deref() == Some(self.game.0.as_str()),
+            Store::Manual | Store::Grapple => p.tags.grapple_game.as_deref() == Some(self.game.0.as_str()),
         }
     }
 
@@ -445,6 +445,7 @@ pub fn store_of(id: &GameId) -> Store {
     match id.0.split_once(':').map(|(s, _)| s) {
         Some("steam") => Store::Steam,
         Some("epic") => Store::Epic,
+        Some("grapple") => Store::Grapple,
         _ => Store::Manual,
     }
 }

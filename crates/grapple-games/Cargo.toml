@@ -1,0 +1,29 @@
+[package]
+name = "grapple-games"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Games published on grapple: the signed list, small updates, the link to the running game, and grapple-publish"
+
+[dependencies]
+grapple-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["net", "io-util"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+sha2 = "0.10"
+subtle = "2"
+base64 = "0.22"
+getrandom = "0.3"
+zstd = { version = "0.13", default-features = false }
+fastcdc = { version = "3", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["net", "io-util", "test-util"] }
