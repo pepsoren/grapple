@@ -4,9 +4,29 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-/// The account id: the numeric folder in `userdata/` (the one named in `loginusers.vdf` as most recent, else the
-/// newest `localconfig.vdf`).
+/// The account in `loginusers.vdf` that signed in last.
+fn most_recent(text: &str) -> Option<u32> {
+    let mut user = None;
+    for line in text.lines() {
+        let mut parts = line.split('"').filter(|s| !s.trim().is_empty());
+        match (parts.next(), parts.next()) {
+            (Some(id), None) if id.trim().bytes().all(|b| b.is_ascii_digit()) => {
+                user = id.trim().parse::<u64>().ok().and_then(|n| u32::try_from(n.checked_sub(crate::steam::steam_id64(0))?).ok()).filter(|n| *n > 0);
+            }
+            (Some(k), Some("1")) if k.eq_ignore_ascii_case("MostRecent") => return user,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The account id (the numeric folder in `userdata/`): the one named in `loginusers.vdf` as most recent, else the
+/// one with the newest `localconfig.vdf`.
 pub fn account_id(steam_root: &Path) -> Option<u32> {
+    let users = steam_root.join("config/loginusers.vdf");
+    if let Some(id) = std::fs::metadata(&users).is_ok_and(|m| m.len() <= 4_000_000).then(|| std::fs::read_to_string(&users).ok()).flatten().and_then(|t| most_recent(&t)) {
+        return Some(id);
+    }
     let ud = steam_root.join("userdata");
     let mut ids: Vec<(std::time::SystemTime, u32)> = std::fs::read_dir(&ud)
         .ok()?
@@ -101,6 +121,23 @@ mod tests {
         let d = root();
         assert_eq!(account_id(d.path()), Some(12345678));
         assert_eq!(account_id(&d.path().join("nope")), None);
+    }
+
+    #[test]
+    fn account_id_is_who_signed_in_last_not_whose_files_are_newest() {
+        let d = root();
+        std::fs::write(d.path().join("userdata/12345678/config/localconfig.vdf"), "").unwrap();
+        let users = |a: u8, b: u8| {
+            let one = |id: u64, name: &str, recent: u8| format!("\t\"{id}\"\n\t{{\n\t\t\"AccountName\"\t\t\"{name}\"\n\t\t\"PersonaName\"\t\t\"1\"\n\t\t\"MostRecent\"\t\t\"{recent}\"\n\t\t\"Timestamp\"\t\t\"1\"\n\t}}\n");
+            let text = format!("\"users\"\n{{\n{}{}}}\n", one(crate::steam::steam_id64(12345678), "a", a), one(crate::steam::steam_id64(777), "b", b));
+            std::fs::write(d.path().join("config/loginusers.vdf"), text).unwrap();
+        };
+        users(0, 1);
+        assert_eq!(account_id(d.path()), Some(777));
+        users(1, 0);
+        assert_eq!(account_id(d.path()), Some(12345678));
+        users(0, 0);
+        assert_eq!(account_id(d.path()), Some(12345678), "nobody named: the newest files");
     }
 
     #[test]

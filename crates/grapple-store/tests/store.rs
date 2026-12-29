@@ -309,12 +309,171 @@ async fn a_long_wishlist_on_sale_at_once_does_not_become_a_wall_of_alerts() {
     let h = harness(w).await;
     h.store.wishlist_tick_now().await;
     assert_eq!(h.sales().len(), 3);
+    assert_eq!(h.more_sales(), [3], "one notification says how many more");
+    h.store.wishlist_tick_now().await;
+    assert_eq!((h.sales().len(), h.more_sales().len()), (3, 1), "all of them were told");
+    // the fifth gets cheaper still: news of its own
+    h.srv.world.lock().unwrap().games.get_mut(&5).unwrap().fin = 2000;
+    h.store.db().age_prices(7 * 3600).unwrap();
+    h.store.wishlist_tick_now().await;
+    assert_eq!((h.sales().len(), h.sales()[3].name.as_str()), (4, "Sale 5"));
+    h.srv.world.lock().unwrap().games.get_mut(&6).unwrap().fin = 1000;
+    h.store.db().age_prices(7 * 3600).unwrap();
     let mut s = h.store.settings_get();
     assert!(s.wishlist_alerts);
     s.wishlist_alerts = false;
     h.store.settings_set(s).unwrap();
     h.store.wishlist_tick_now().await;
-    assert_eq!(h.sales().len(), 3);
+    assert_eq!(h.sales().len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sales_of_owned_games_stay_quiet_and_a_nameless_one_waits_for_its_name() {
+    let mut w = world_with(vec![game(1, "Mine").price(10000, 5000), game(2, "Mine On Epic").price(10000, 5000), game(3, "Later").price(10000, 5000)]);
+    w.wishlist = vec![1, 2, 3];
+    let h = harness(w).await;
+    h.lib.owned.lock().unwrap().extend([owned("steam:1", "Mine", 5), owned("epic:Sugar", "Mine On Epic", 5)]);
+    h.store.wishlist_tick_now().await;
+    assert_eq!(h.sales().iter().map(|s| s.key.as_str()).collect::<Vec<_>>(), ["steam:3"]);
+
+    // the price is known, the name cannot be fetched: not told, and not taken for told
+    let mut w = world_with(vec![game(3, "Later").price(10000, 5000)]);
+    w.wishlist = vec![3];
+    let h = harness(w).await;
+    h.store.region_set(Some("ZA".into())).unwrap();
+    h.store.wait_idle(IDLE).await;
+    h.events.lock().unwrap().clear();
+    let db = h.store.db();
+    db.put_info_missing("ZA", 3).unwrap();
+    db.wish_set_name("steam:3", "").unwrap();
+    db.rearm_sale("steam:3").unwrap();
+    let game3 = h.srv.world.lock().unwrap().games.remove(&3).unwrap();
+    h.store.wishlist_tick_now().await;
+    assert!(h.sales().is_empty() && h.more_sales().is_empty());
+    h.srv.world.lock().unwrap().games.insert(3, game3);
+    h.store.wishlist_tick_now().await;
+    assert_eq!(h.sales().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sale_told_in_one_country_says_nothing_about_another() {
+    let mut w = world_with(vec![game(1, "Sale").price(10000, 5000)]);
+    w.wishlist = vec![1];
+    let h = harness(w).await;
+    // Told in the US at 3.12 dollars. In ZA it is 50 rand: a bigger number, and still news there.
+    let mut told = Vec::new();
+    for cc in ["US", "ZA", "US"] {
+        h.store.region_set(Some(cc.into())).unwrap();
+        h.store.wait_idle(IDLE).await;
+        h.store.wishlist_tick_now().await;
+        told.push(h.sales().len());
+    }
+    assert_eq!(told, [1, 2, 2], "and back in the US nothing is new");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn games_steam_no_longer_sells_and_failures_do_not_loop() {
+    let mut w = world_with(vec![game(1, "Still Here")]);
+    w.wishlist = vec![1, 999]; // 999: gone from the store
+    let h = harness(w).await;
+    let visit = async || {
+        h.events.lock().unwrap().clear();
+        h.store.wishlist().await.unwrap();
+        h.store.wait_idle(IDLE).await;
+        h.changed_count()
+    };
+    assert!(visit().await > 0, "the first visit brings the data");
+    let asked = h.srv.steam_total();
+    assert_eq!(visit().await, 0, "nothing new: the page is not told to load again");
+    assert_eq!(h.srv.steam_total(), asked);
+
+    // Steam is down: no news, and a visit right after does not ask again
+    h.store.db().age_prices(7 * 3600).unwrap();
+    h.srv.prices_down.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(visit().await, 0);
+    let asked = h.srv.steam_total();
+    assert_eq!(visit().await, 0);
+    assert_eq!(h.srv.steam_total(), asked);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_wishlist_answer_changes_nothing_and_another_account_has_its_own() {
+    let mut w = world();
+    w.wishlist = vec![2, 14];
+    let h = harness(w).await;
+    h.store.wishlist_tick_now().await;
+    h.store.wishlist_set("steam:2", false).await.unwrap();
+    h.srv.no_wishlist.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.store.db().kv_touch("wishlist_sync", 0).unwrap();
+    h.store.wishlist_tick_now().await;
+    assert_eq!(keys(&h.store.wishlist().await.unwrap()), ["steam:14"]);
+    h.store.wait_idle(IDLE).await;
+
+    // Somebody else signed in to Steam here; their wishlist is private.
+    let me = h.lib.steam_id.lock().unwrap().replace(76561197960265729);
+    h.store.wishlist_tick_now().await;
+    assert!(h.store.wishlist().await.unwrap().is_empty());
+    h.store.wait_idle(IDLE).await;
+    *h.lib.steam_id.lock().unwrap() = me;
+    h.store.wishlist_tick_now().await;
+    assert_eq!(keys(&h.store.wishlist().await.unwrap()), ["steam:14"]);
+    assert_eq!(h.store.wishlist_hidden().await.unwrap().len(), 1);
+    h.store.wait_idle(IDLE).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_search_does_not_wait_for_steams_break_to_end() {
+    let (mut steam, light, cdn) = fast_limits();
+    (steam.backoff_base, steam.backoff_max) = (Duration::from_secs(60), Duration::from_secs(60));
+    let h = harness_with(world(), (steam, light, cdn)).await;
+    h.srv.limit_next.store(1, std::sync::atomic::Ordering::SeqCst);
+    assert!(h.store.refresh_now(false).await.is_err());
+    let r = tokio::time::timeout(Duration::from_secs(5), h.store.search("craft", StoreFilters::default())).await.expect("an answer at once");
+    assert_eq!(r.unwrap_err(), grapple_store::Error::RateLimited);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_currency_forgets_the_under_limit() {
+    let h = built(world()).await;
+    h.store.under(5000, false).await.unwrap();
+    let mut s = h.store.settings_get();
+    s.hide_violent = true;
+    h.store.settings_set(s.clone()).unwrap();
+    assert_eq!(h.store.front().await.unwrap().under.tier_minor, 5000, "other settings leave it alone");
+    s.display_currency = "USD".into();
+    h.store.settings_set(s).unwrap();
+    assert_ne!(h.store.front().await.unwrap().under.tier_minor, 5000);
+    h.store.wait_idle(IDLE).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_giveaway_ends_and_the_next_one_begins() {
+    let h = harness(world()).await;
+    h.store.refresh_now(false).await.unwrap();
+    let free = async || h.store.front().await.unwrap().epic_free;
+    let bad = free().await[0].game.key.clone();
+    h.store.wishlist_set(&bad, true).await.unwrap();
+    h.store.wishlist_tick_now().await;
+    assert_eq!(h.sales().iter().map(|s| (s.key.clone(), s.discount_pct)).collect::<Vec<_>>(), [(bad.clone(), 100)]);
+
+    // Three days later: Bad Cheese costs money again, Sker Ritual is free now. (The feed still has the old prices.)
+    h.srv.feed_days.store(3, std::sync::atomic::Ordering::SeqCst);
+    h.store.db().kv_touch("epicfeed:ZA", 0).unwrap();
+    h.store.wishlist_tick_now().await;
+    let f = free().await;
+    assert_eq!(f.iter().map(|e| (e.game.name.as_str(), e.now)).collect::<Vec<_>>(), [("Sker Ritual", true)]);
+    assert_eq!((f[0].game.prices[0].final_price.minor, f[0].game.prices[0].discount_pct), (0, 100));
+    let g = h.store.game(&bad).await.unwrap().game;
+    assert_eq!((g.prices[0].final_price.minor, g.prices[0].discount_pct), (g.prices[0].original.minor, 0));
+    assert_eq!(h.sales().len(), 1);
+    // and a sale after it is news
+    let (json, _) = h.store.db().epic_offer(&bad).unwrap().unwrap();
+    let mut o: grapple_store::epic::EpicOffer = serde_json::from_str(&json).unwrap();
+    o.current.minor = o.original.minor / 2;
+    h.store.db().put_epic_offer(&bad, &serde_json::to_string(&o).unwrap()).unwrap();
+    h.store.wishlist_tick_now().await;
+    assert_eq!(h.sales().last().map(|s| (s.key.clone(), s.discount_pct)), Some((bad, 50)));
+    h.store.wait_idle(IDLE).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -346,7 +505,7 @@ async fn epic_free_games_are_real_and_epic_prices_need_a_source() {
     let names: Vec<&str> = f.epic_free.iter().map(|e| e.game.name.as_str()).collect();
     assert_eq!(names, ["Bad Cheese", "Sker Ritual"], "free now first, then free next");
     assert!(f.epic_free[0].now && !f.epic_free[1].now);
-    assert_eq!(f.epic_free[0].until.as_deref(), Some("2026-10-22T15:00:00.000Z"));
+    assert_eq!(f.epic_free[0].until.as_deref(), Some(feed_date("2026-10-22T15:00:00.000Z", 0).as_str()));
     let bad = &f.epic_free[0].game.prices[0];
     assert_eq!((bad.store, bad.final_price.minor, bad.discount_pct), (StoreKind::Epic, 0, 100));
     assert!(bad.original.minor > 0 && bad.url.starts_with("https://store.epicgames.com/"));
@@ -359,7 +518,10 @@ async fn epic_free_games_are_real_and_epic_prices_need_a_source() {
     assert_eq!(h.store.epic_source_name(), "none");
     assert!(h.store.buy_target("steam:1", StoreKind::Epic).is_err());
 
-    // with a key (kept in the key store, header-only) Epic's price shows and Buy has a target
+    // with a key (kept in the key store, header-only) Epic's price shows
+    // (asked for in the country of the Steam store when nothing else is known)
+    h.store.db().set_setting("store.epic_country", &"US").unwrap();
+    // and Buy has a target
     *h.srv.itad_epic_price.lock().unwrap() = Some((1500, 500, 67)); // dollars: $15.00 -> $5.00
     let s = h.store.itad_key_set(Some("test-key-123".into())).await.unwrap();
     assert_eq!(s.itad_key, Some(true));

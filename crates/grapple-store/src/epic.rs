@@ -25,6 +25,18 @@ pub struct Window {
     pub until: String,
 }
 
+impl Window {
+    /// Whether it runs at `now` (seconds). The end is known when it is stored: nobody has to ask Epic again.
+    pub fn is_on(&self, now: i64) -> bool {
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok().map(|t| t.timestamp());
+        at(&self.from).zip(at(&self.until)).is_some_and(|(from, until)| from <= now && now < until)
+    }
+
+    pub fn is_ahead(&self, now: i64) -> bool {
+        chrono::DateTime::parse_from_rfc3339(&self.from).is_ok_and(|t| t.timestamp() > now)
+    }
+}
+
 /// An offer from the free-games feed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EpicOffer {
@@ -59,6 +71,28 @@ impl EpicOffer {
         match &self.page_slug {
             Some(s) => format!("https://store.epicgames.com/en-US/p/{s}"),
             None => format!("https://store.epicgames.com/en-US/browse?q={}", self.title.replace(' ', "%20")),
+        }
+    }
+
+    /// The giveaway running at `now`: the one that ran when the offer was stored, or the announced one by now.
+    pub fn free_at(&self, now: i64) -> Option<&Window> {
+        [&self.free_now, &self.free_next].into_iter().flatten().find(|w| w.is_on(now))
+    }
+
+    /// The price at `now` and its discount in percent. `None` when nobody knows: a stored price that is no longer
+    /// `fresh` could be anything by now, only a giveaway says itself how long it lasts.
+    pub fn price_at(&self, now: i64, fresh: bool) -> Option<(Money, u32)> {
+        if self.free_at(now).is_some() {
+            return Some((Money::new(0, self.original.currency.clone()), 100));
+        }
+        if !fresh {
+            return None;
+        }
+        // Price 0 from a giveaway that has ended: back to the regular price.
+        let over = self.free_now.is_some() && self.current.minor == 0;
+        match self.discount_pct() {
+            pct if pct > 0 && !over => Some((self.current.clone(), pct)),
+            _ => Some((self.original.clone(), 0)),
         }
     }
 
@@ -421,6 +455,27 @@ mod tests {
         assert!(et.free_now.is_none() && et.free_next.is_none());
         let herds = offers.iter().find(|o| o.title.starts_with("Them")).unwrap();
         assert_eq!(herds.discount_pct(), 0);
+    }
+
+    #[test]
+    fn a_giveaway_is_free_only_while_it_runs() {
+        let offers = parse_free_games(&fx("epic_free.json")).unwrap();
+        let find = |t: &str| offers.iter().find(|o| o.title == t).unwrap();
+        let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp();
+        let (during, after) = (at("2026-10-20T12:00:00Z"), at("2026-10-22T15:00:00Z"));
+
+        let bad = find("Bad Cheese");
+        assert_eq!(bad.price_at(during, false), Some((Money::new(0, "ZAR"), 100)), "its end is known, however old the copy");
+        assert_eq!(bad.price_at(after, true), Some((bad.original.clone(), 0)));
+        assert_eq!(bad.price_at(after, false), None);
+        // a sale after it counts again
+        let mut sale = bad.clone();
+        sale.current.minor = sale.original.minor / 2;
+        assert_eq!(sale.price_at(after, true).unwrap().1, 50);
+
+        let sker = find("Sker Ritual");
+        assert!(sker.free_at(during).is_none() && sker.free_next.as_ref().unwrap().is_ahead(during));
+        assert_eq!(sker.price_at(after, false), Some((Money::new(0, "ZAR"), 100)), "the announced one has begun");
     }
 
     #[test]

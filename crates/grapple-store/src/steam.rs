@@ -333,19 +333,19 @@ pub fn parse_items(text: &str, names: &HashMap<u32, String>, currency: Option<&s
     Ok(out)
 }
 
-/// `IWishlistService/GetWishlist`.
-pub fn parse_wishlist(text: &str) -> Result<Vec<WishItem>> {
+/// `IWishlistService/GetWishlist`. `None`: Steam gave no list (`{"response":{}}`: a private wishlist, or a hiccup).
+pub fn parse_wishlist(text: &str) -> Result<Option<Vec<WishItem>>> {
     let v: Value = serde_json::from_str(text)?;
     let items = v.pointer("/response/items");
     match items {
-        // A private wishlist answers `{"response":{}}`.
-        None => Ok(Vec::new()),
-        Some(a) => Ok(a
-            .as_array()
+        None => Ok(None),
+        Some(a) => Ok(Some(
+            a.as_array()
             .ok_or_else(|| Error::Parse("wishlist: items is not a list".into()))?
             .iter()
             .filter_map(|i| Some(WishItem { appid: u32::try_from(i.get("appid")?.as_u64()?).ok()?, added: i.get("date_added").and_then(Value::as_i64).unwrap_or(0) }))
-            .collect()),
+            .collect(),
+        )),
     }
 }
 
@@ -482,7 +482,7 @@ impl Steam {
         Ok(parse_tags(&r.text()))
     }
 
-    pub async fn wishlist(&self, steamid: u64) -> Result<Vec<WishItem>> {
+    pub async fn wishlist(&self, steamid: u64) -> Result<Option<Vec<WishItem>>> {
         let url = format!("{}/IWishlistService/GetWishlist/v1/?steamid={steamid}", self.net.endpoints.steam_api);
         parse_wishlist(&self.ok(Svc::Steam, &url, &[]).await?.text())
     }
@@ -629,9 +629,10 @@ mod tests {
 
     #[test]
     fn wishlist_and_charts() {
-        let w = parse_wishlist(&fx("wishlist.json")).unwrap();
+        let w = parse_wishlist(&fx("wishlist.json")).unwrap().unwrap();
         assert_eq!(w[0], WishItem { appid: 221100, added: 1689278026 });
-        assert!(parse_wishlist("{\"response\":{}}").unwrap().is_empty(), "a private wishlist is empty, not an error");
+        assert!(parse_wishlist("{\"response\":{}}").unwrap().is_none(), "no list is not an empty list");
+        assert_eq!(parse_wishlist("{\"response\":{\"items\":[]}}").unwrap().map(|l| l.len()), Some(0));
         let m = parse_most_played(&fx("mostplayed.json")).unwrap();
         assert_eq!(m[0].0, 730);
         assert_eq!(steam_id64(12345678), 76561197972611406);

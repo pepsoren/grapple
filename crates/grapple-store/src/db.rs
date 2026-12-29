@@ -38,6 +38,11 @@ const MIGRATIONS: &[&str] = &[
      CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     // v2: which Epic offer is a Steam game (a confident match only; a row without a namespace is "no match")
     "CREATE TABLE epic_map (appid INTEGER PRIMARY KEY, namespace TEXT, offer TEXT, slug TEXT, title TEXT, at INTEGER NOT NULL);",
+    // v3: Steam wishlist rows that are not in view, per Steam account: those of another account on this computer
+    // (`listed`), and those that left the list, kept for what was chosen about them (hidden, notify)
+    "CREATE TABLE wish_away (
+         account TEXT NOT NULL, key TEXT NOT NULL, name TEXT NOT NULL, hidden INTEGER NOT NULL, notify INTEGER NOT NULL,
+         added_at INTEGER NOT NULL, listed INTEGER NOT NULL, PRIMARY KEY (account, key));",
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
@@ -86,7 +91,32 @@ impl StoreDb {
         {
             std::fs::create_dir_all(parent)?;
         }
-        Self::from_connection(Connection::open(path)?)
+        // What a crash leaves behind: only then is it worth reading the whole file.
+        let check = std::fs::metadata(beside(path, "-wal")).is_ok_and(|m| m.len() > 0);
+        match Self::open_file(path, check) {
+            Err(Error::Damaged(e)) => {
+                tracing::warn!("store: the database is damaged ({e}); it is set aside and a new one made");
+                for end in ["-wal", "-shm", ""] {
+                    match std::fs::rename(beside(path, end), beside(path, &format!(".damaged{end}"))) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+                        _ => {}
+                    }
+                }
+                Self::open_file(path, false)
+            }
+            r => r,
+        }
+    }
+
+    fn open_file(path: &Path, check: bool) -> Result<StoreDb> {
+        let conn = Connection::open(path)?;
+        if check {
+            let found: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+            if found != "ok" {
+                return Err(Error::Damaged(found));
+            }
+        }
+        Self::from_connection(conn)
     }
 
     pub fn open_in_memory() -> Result<StoreDb> {
@@ -350,9 +380,37 @@ impl StoreDb {
         Ok(())
     }
 
-    /// Merge the public Steam wishlist: new ids appear, ids no longer there (and not added locally) go.
-    /// `date_added` of Steam ones is kept as the order. Returns the keys that are new.
-    pub fn wish_sync_steam(&self, items: &[(u32, i64)]) -> Result<Vec<String>> {
+    /// Show the Steam wishlist of this account. Another account's rows make room for the ones this one had here.
+    /// `true` when that happened.
+    pub fn wish_use_account(&self, account: u64) -> Result<bool> {
+        let account = account.to_string();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let before: Option<String> = tx.query_row("SELECT value FROM kv WHERE key = 'wishlist_sync'", [], |r| r.get(0)).optional()?;
+        let Some(before) = before.filter(|b| *b != account) else { return Ok(false) };
+        tx.execute(
+            "INSERT OR REPLACE INTO wish_away(account, key, name, hidden, notify, added_at, listed)
+             SELECT ?1, key, name, hidden, notify, added_at, 1 FROM wish WHERE origin = 'steam'",
+            params![before],
+        )?;
+        tx.execute("DELETE FROM wish WHERE origin = 'steam'", [])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO wish(key, name, origin, hidden, notify, added_at)
+             SELECT key, name, 'steam', hidden, notify, added_at FROM wish_away WHERE account = ?1 AND listed = 1",
+            params![account],
+        )?;
+        tx.execute("DELETE FROM wish_away WHERE account = ?1 AND listed = 1", params![account])?;
+        // Not synced yet.
+        tx.execute("UPDATE kv SET value = ?1, at = 0 WHERE key = 'wishlist_sync'", params![account])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Merge the account's public Steam wishlist: new ids appear, ids no longer there (and not added locally) go.
+    /// What was chosen about a game (hidden, notify) is kept for when it comes back. `date_added` of Steam ones is
+    /// kept as the order. Returns the keys that are new.
+    pub fn wish_sync_steam(&self, account: u64, items: &[(u32, i64)]) -> Result<Vec<String>> {
+        let account = account.to_string();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let mut new = Vec::new();
@@ -364,7 +422,15 @@ impl StoreDb {
             if n == 0 {
                 let had: Option<String> = tx.query_row("SELECT key FROM wish WHERE key = ?1", params![key], |r| r.get(0)).optional()?;
                 if had.is_none() {
-                    tx.execute("INSERT INTO wish(key, name, origin, hidden, notify, added_at) VALUES (?1, '', 'steam', 0, 1, ?2)", params![key, added])?;
+                    let back = tx.execute(
+                        "INSERT INTO wish(key, name, origin, hidden, notify, added_at)
+                         SELECT key, name, 'steam', hidden, notify, ?3 FROM wish_away WHERE account = ?1 AND key = ?2",
+                        params![account, key, added],
+                    )?;
+                    if back == 0 {
+                        tx.execute("INSERT INTO wish(key, name, origin, hidden, notify, added_at) VALUES (?1, '', 'steam', 0, 1, ?2)", params![key, added])?;
+                    }
+                    tx.execute("DELETE FROM wish_away WHERE account = ?1 AND key = ?2", params![account, key])?;
                     new.push(key);
                 }
             }
@@ -375,6 +441,11 @@ impl StoreDb {
             rows.collect::<std::result::Result<Vec<_>, _>>()?.into_iter().filter(|k| !seen.contains(k)).collect()
         };
         for k in stale {
+            tx.execute(
+                "INSERT OR REPLACE INTO wish_away(account, key, name, hidden, notify, added_at, listed)
+                 SELECT ?1, key, name, hidden, notify, added_at, 0 FROM wish WHERE key = ?2",
+                params![account, k],
+            )?;
             tx.execute("DELETE FROM wish WHERE key = ?1", params![k])?;
         }
         tx.commit()?;
@@ -485,6 +556,24 @@ impl StoreDb {
     }
 
     // ------------------------------------------------------------------------------------------ sale alerts
+    //
+    // The key names the country after an `@`: a price says nothing about one in another currency.
+
+    /// Rows from before the country was part of the key were about the countries in use.
+    pub fn adopt_sale_seen(&self, steam_cc: &str, epic_cc: &str) -> Result<()> {
+        self.lock().execute(
+            "UPDATE OR REPLACE sale_seen SET key = key || '@' || CASE WHEN key LIKE 'epic:%' OR key LIKE '%|epic' THEN ?2 ELSE ?1 END
+             WHERE instr(key, '@') = 0",
+            params![steam_cc, epic_cc],
+        )?;
+        Ok(())
+    }
+
+    /// Forget every sale told about a game: the next one is news again.
+    pub fn rearm_sale(&self, key: &str) -> Result<()> {
+        self.lock().execute("DELETE FROM sale_seen WHERE key = ?1 OR key LIKE ?1 || '@%' OR key LIKE ?1 || '|%'", params![key])?;
+        Ok(())
+    }
 
     pub fn sale_seen(&self, key: &str) -> Result<Option<i64>> {
         Ok(self.lock().query_row("SELECT final FROM sale_seen WHERE key = ?1", params![key], |r| r.get(0)).optional()?)
@@ -503,6 +592,25 @@ impl StoreDb {
         Ok(())
     }
 
+    // ------------------------------------------------------------------------------------------- tidying
+
+    /// Drop what nobody will look at again: lists a month old, searches a week old, and prices older than three
+    /// months except the lowest ones ("lowest seen" needs those).
+    pub fn tidy(&self, now: i64) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let day = 86_400;
+        tx.execute("DELETE FROM kv WHERE key LIKE 'search:%' AND at < ?1", params![now - 7 * day])?;
+        tx.execute("DELETE FROM kv WHERE (key LIKE 'under:%' OR key LIKE 'taglist:%') AND at < ?1", params![now - 30 * day])?;
+        tx.execute(
+            "DELETE FROM price_history WHERE at < ?1
+             AND id NOT IN (SELECT id FROM (SELECT id, MIN(final) FROM price_history GROUP BY key, store, currency))",
+            params![now - 90 * day],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     // ---------------------------------------------------------------------------------------------- art
 
     pub fn art_missing(&self, key: &str, kind: &str, max_age: i64) -> Result<bool> {
@@ -517,6 +625,13 @@ impl StoreDb {
         )?;
         Ok(())
     }
+}
+
+/// `store.db` -> `store.db-wal`.
+fn beside(path: &Path, end: &str) -> std::path::PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(end);
+    s.into()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -566,6 +681,102 @@ mod tests {
         let p = dir.path().join("s.db");
         Connection::open(&p).unwrap().execute_batch("PRAGMA user_version = 999").unwrap();
         assert!(StoreDb::open(&p).is_err());
+        assert!(p.exists() && !dir.path().join("s.db.damaged").exists(), "it is not broken: left alone");
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_and_the_store_works_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (p, aside) = (dir.path().join("s.db"), dir.path().join("s.db.damaged"));
+        std::fs::write(&p, "this was a database once, before the disk was full".repeat(100)).unwrap();
+        StoreDb::open(&p).unwrap().set_setting("a", &5).unwrap();
+        assert!(std::fs::read_to_string(&aside).unwrap().starts_with("this was"));
+        assert_eq!(StoreDb::open(&p).unwrap().setting::<i32>("a").unwrap(), Some(5), "and the new one stays");
+
+        // Broken further in, after a crash: the start of the file is still fine.
+        let db = StoreDb::open(&p).unwrap();
+        for i in 0..300 {
+            db.kv_set(&format!("k{i}"), &"x".repeat(500)).unwrap();
+        }
+        drop(db);
+        let mut bytes = std::fs::read(&p).unwrap();
+        let len = bytes.len();
+        bytes[8192..len - 4096].fill(0x5a);
+        std::fs::write(&p, bytes).unwrap();
+        std::fs::write(dir.path().join("s.db-wal"), "left by a crash").unwrap();
+        let db = StoreDb::open(&p).unwrap();
+        assert_eq!(db.setting::<i32>("a").unwrap(), None);
+        assert!(std::fs::metadata(&aside).unwrap().len() > 8192);
+    }
+
+    #[test]
+    fn a_v2_database_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("s.db");
+        let c = Connection::open(&p).unwrap();
+        for sql in &MIGRATIONS[..2] {
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "PRAGMA user_version = 2;
+             INSERT INTO wish VALUES ('steam:10', 'Ten', 'steam', 1, 1, 100), ('steam:20', 'Twenty', 'steam', 0, 0, 200), ('epic:a:b', 'Mine', 'local', 0, 1, 300);
+             INSERT INTO kv VALUES ('wishlist_sync', '111', 5);
+             INSERT INTO sale_seen VALUES ('steam:20', 500, 1), ('steam:20|epic', 400, 1), ('epic:a:b', 0, 1);",
+        )
+        .unwrap();
+        drop(c);
+        let db = StoreDb::open(&p).unwrap();
+        let ten = db.wish_get("steam:10").unwrap().unwrap();
+        assert!(ten.hidden && ten.name == "Ten" && db.wish_all().unwrap().len() == 3);
+        assert!(!db.wish_use_account(111).unwrap(), "the rows are this account's");
+        assert_eq!(db.wish_all().unwrap().len(), 3);
+        db.adopt_sale_seen("ZA", "US").unwrap();
+        assert_eq!((db.sale_seen("steam:20@ZA").unwrap(), db.sale_seen("steam:20|epic@US").unwrap(), db.sale_seen("epic:a:b@US").unwrap()), (Some(500), Some(400), Some(0)));
+        db.adopt_sale_seen("DE", "DE").unwrap();
+        assert_eq!((db.sale_seen("steam:20@ZA").unwrap(), db.sale_seen("steam:20@DE").unwrap()), (Some(500), None));
+        db.rearm_sale("steam:20").unwrap();
+        assert_eq!((db.sale_seen("steam:20@ZA").unwrap(), db.sale_seen("steam:20|epic@US").unwrap(), db.sale_seen("epic:a:b@US").unwrap()), (None, None, Some(0)));
+    }
+
+    #[test]
+    fn choices_about_a_wishlist_game_outlive_its_row() {
+        let db = StoreDb::open_in_memory().unwrap();
+        let list = [(10, 100), (20, 200), (30, 300)];
+        db.wish_sync_steam(1, &list).unwrap();
+        db.kv_set("wishlist_sync", &1u64).unwrap();
+        db.wish_remove("steam:10").unwrap();
+        db.wish_set_notify("steam:20", false).unwrap();
+        db.wish_add_local("steam:99", "By hand").unwrap();
+        let mine = db.wish_all().unwrap();
+        // everything leaves the Steam list, then comes back
+        db.wish_sync_steam(1, &[]).unwrap();
+        assert_eq!(db.wish_all().unwrap().len(), 1);
+        db.wish_sync_steam(1, &list).unwrap();
+        assert_eq!(db.wish_all().unwrap(), mine);
+        // somebody else uses Steam here: their list, their choices
+        assert!(db.wish_use_account(2).unwrap());
+        assert_eq!(db.wish_all().unwrap().len(), 1, "only what was added by hand");
+        db.wish_sync_steam(2, &[(10, 100)]).unwrap();
+        assert!(!db.wish_get("steam:10").unwrap().unwrap().hidden);
+        // and back, without asking Steam
+        assert!(db.wish_use_account(1).unwrap());
+        assert_eq!(db.wish_all().unwrap(), mine);
+    }
+
+    #[test]
+    fn tidying_keeps_the_lowest_price_and_what_is_new() {
+        let db = StoreDb::open_in_memory().unwrap();
+        db.kv_set("search:ZA:x", &1).unwrap();
+        db.kv_set("top:ZA", &1).unwrap();
+        for p in [9000, 4000, 9000, 7000] {
+            db.record_price("steam:1", "steam", "ZAR", 9000, p, 0).unwrap();
+        }
+        db.tidy(now()).unwrap();
+        assert!(db.kv_get::<i32>("search:ZA:x").unwrap().is_some() && db.history_len("steam:1").unwrap() == 4);
+        db.tidy(now() + 100 * 86_400).unwrap();
+        assert!(db.kv_get::<i32>("search:ZA:x").unwrap().is_none() && db.kv_get::<i32>("top:ZA").unwrap().is_some());
+        assert_eq!(db.history_len("steam:1").unwrap(), 1);
+        assert_eq!(db.history_lows("steam:1").unwrap()[0].2, 4000);
     }
 
     #[test]
@@ -623,14 +834,14 @@ mod tests {
     fn wishlist_merges_steam_and_local() {
         let db = StoreDb::open_in_memory().unwrap();
         db.wish_add_local("epic:ns:offer", "Bad Cheese").unwrap();
-        assert_eq!(db.wish_sync_steam(&[(10, 100), (20, 200)]).unwrap(), ["steam:10", "steam:20"]);
-        assert_eq!(db.wish_sync_steam(&[(10, 100), (30, 300)]).unwrap(), ["steam:30"], "20 left the Steam wishlist");
+        assert_eq!(db.wish_sync_steam(1, &[(10, 100), (20, 200)]).unwrap(), ["steam:10", "steam:20"]);
+        assert_eq!(db.wish_sync_steam(1, &[(10, 100), (30, 300)]).unwrap(), ["steam:30"], "20 left the Steam wishlist");
         let keys: Vec<String> = db.wish_all().unwrap().into_iter().map(|w| w.key).collect();
         assert!(keys.contains(&"steam:10".into()) && keys.contains(&"steam:30".into()) && keys.contains(&"epic:ns:offer".into()));
         assert!(!keys.contains(&"steam:20".into()));
         // removing a Steam entry hides it, and a later sync does not bring it back
         db.wish_remove("steam:10").unwrap();
-        db.wish_sync_steam(&[(10, 100), (30, 300)]).unwrap();
+        db.wish_sync_steam(1, &[(10, 100), (30, 300)]).unwrap();
         assert!(db.wish_get("steam:10").unwrap().unwrap().hidden);
         // adding it again shows it
         assert_eq!(db.wish_hidden().unwrap().len(), 1);

@@ -139,6 +139,51 @@ async fn epic_is_priced_in_the_country_the_account_bills_in() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_search_does_not_stop_the_prices_of_known_games() {
+    let (h, _s) = with_account("good", "good").await;
+    h.store.refresh_now(false).await.unwrap();
+    // A game nobody has looked for yet, and Epic no longer lets this login search.
+    h.srv.world.lock().unwrap().games.insert(6, game(6, "Brand New").price(5000, 5000));
+    h.srv.world.lock().unwrap().top.insert(0, 6);
+    {
+        let mut e = h.srv.epic.lock().unwrap();
+        e.search_ok = false;
+        e.offers[0].now = 700;
+    }
+    h.store.db().age_epic_quotes(7 * 3600).unwrap();
+    h.store.refresh_now(true).await.unwrap();
+    // (the front, not the game's page: that one asks for its own price)
+    let top = h.store.front().await.unwrap().top;
+    assert!(top.iter().any(|g| g.key == "steam:6"));
+    let known = top.into_iter().find(|g| g.key == "steam:1").unwrap();
+    assert_eq!(known.prices.iter().find(|p| p.store == StoreKind::Epic).unwrap().native.minor, 700);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_epic_price_nobody_confirms_is_not_shown_for_long() {
+    let (h, s) = with_account("good", "good").await;
+    h.store.refresh_now(false).await.unwrap();
+    s.signed_in.store(false, Ordering::SeqCst);
+    let epic = async || h.store.game("steam:1").await.unwrap().game.prices.iter().any(|p| p.store == StoreKind::Epic);
+    h.store.db().age_epic_quotes(86_400).unwrap();
+    assert!(epic().await, "a day old: still good");
+    h.store.db().age_epic_quotes(86_400).unwrap();
+    assert!(!epic().await, "two days old: it could be anything by now");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_an_epic_login_epic_prices_are_those_of_the_steam_country() {
+    let h = harness(world()).await;
+    *h.srv.itad_epic_price.lock().unwrap() = Some((20000, 10000, 50));
+    h.store.itad_key_set(Some("itad-key".into())).await.unwrap();
+    h.store.wait_idle(IDLE).await;
+    h.store.refresh_now(false).await.unwrap();
+    let log = h.srv.itad_log.lock().unwrap().clone();
+    let asked: Vec<&String> = log.iter().filter(|(r, _, _)| r == "prices").map(|(_, _, q)| q).collect();
+    assert!(!asked.is_empty() && asked.iter().all(|q| q.contains(r#""country": "ZA""#)), "{asked:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn epic_offers_on_the_wishlist_are_priced_by_id_and_alert_on_a_sale() {
     let (h, _s) = with_account("good", "good").await;
     h.store.refresh_now(false).await.unwrap();

@@ -97,6 +97,12 @@ pub struct Srv {
     pub unlisted_tag: Mutex<Option<&'static str>>,
     pub fx_zar: Mutex<f64>,
     pub epic: Mutex<EpicWorld>,
+    /// Steam answers the wishlist without a list
+    pub no_wishlist: std::sync::atomic::AtomicBool,
+    /// Steam answers prices with 500
+    pub prices_down: std::sync::atomic::AtomicBool,
+    /// how many days have passed since the free-games feed was recorded
+    pub feed_days: AtomicU32,
 }
 
 /// An offer in the fake Epic catalog. Amounts are USD cents.
@@ -120,6 +126,7 @@ pub struct EpicWorld {
     /// the only bearer token Epic accepts
     pub valid_token: String,
     pub price_engine_ok: bool,
+    pub search_ok: bool,
     /// what the services saw: (route, token, detail)
     pub log: Vec<(String, String, String)>,
     pub billing_country: String,
@@ -127,7 +134,7 @@ pub struct EpicWorld {
 
 impl Default for EpicWorld {
     fn default() -> Self {
-        EpicWorld { offers: vec![], valid_token: "good".into(), price_engine_ok: true, log: vec![], billing_country: "ZA".into() }
+        EpicWorld { offers: vec![], valid_token: "good".into(), price_engine_ok: true, search_ok: true, log: vec![], billing_country: "ZA".into() }
     }
 }
 
@@ -309,6 +316,9 @@ async fn appdetails(State(s): S, Query(q): Q, headers: HeaderMap) -> Response {
     let w = s.world.lock().unwrap();
     if q.get("filters").map(String::as_str) == Some("price_overview") {
         s.hit("prices");
+        if s.prices_down.load(Ordering::SeqCst) {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
         let mut m = serde_json::Map::new();
         for id in ids {
             match w.games.get(&id) {
@@ -366,6 +376,9 @@ async fn wishlist(State(s): S, Query(q): Q) -> Response {
         return too_many();
     }
     assert!(q.get("steamid").is_some_and(|v| v.len() == 17));
+    if s.no_wishlist.load(Ordering::SeqCst) {
+        return axum::Json(json!({"response": {}})).into_response();
+    }
     let w = s.world.lock().unwrap();
     let items: Vec<Value> = w.wishlist.iter().enumerate().map(|(i, id)| json!({"appid": id, "priority": 0, "date_added": 1_700_000_000 + i as i64})).collect();
     axum::Json(json!({"response": {"items": items}})).into_response()
@@ -401,9 +414,21 @@ async fn cdn(State(s): S, Path((id, file)): Path<(u32, String)>) -> Response {
     }
 }
 
+/// A date of the recorded feed, moved as if it had been recorded `days` days ago.
+pub fn feed_date(date: &str, days: u32) -> String {
+    static RECORDED: std::sync::OnceLock<chrono::TimeDelta> = std::sync::OnceLock::new();
+    let at = |s: &str| chrono::DateTime::parse_from_rfc3339(s).unwrap().to_utc();
+    let since = *RECORDED.get_or_init(|| chrono::Utc::now() - at("2026-10-20T12:00:00Z"));
+    (at(date) + since - chrono::TimeDelta::days(days as i64)).format("%Y-%m-%dT%H:%M:%S.000Z").to_string()
+}
+
 async fn epic_free(State(s): S) -> Response {
     s.hit("epic");
-    let body = std::fs::read_to_string(format!("{}/tests/fixtures/epic_free.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let mut body = std::fs::read_to_string(format!("{}/tests/fixtures/epic_free.json", env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let days = s.feed_days.load(Ordering::SeqCst);
+    for d in ["2026-10-15T15:00:00.000Z", "2026-10-19T15:00:00.000Z", "2026-10-22T15:00:00.000Z", "2026-10-29T15:00:00.000Z", "2026-11-02T16:00:00.000Z"] {
+        body = body.replace(d, &feed_date(d, days));
+    }
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
@@ -508,6 +533,9 @@ pub async fn harness_with(world: World, limits: (LimitConfig, LimitConfig, Limit
         unlisted_tag: Mutex::new(None),
         fx_zar: Mutex::new(16.0),
         epic: Mutex::new(EpicWorld::default()),
+        no_wishlist: std::sync::atomic::AtomicBool::new(false),
+        prices_down: std::sync::atomic::AtomicBool::new(false),
+        feed_days: AtomicU32::new(0),
     });
     let app = Router::new()
         .route("/steam-store/search/results/", get(search))
@@ -555,6 +583,9 @@ impl Harness {
     pub fn sales(&self) -> Vec<grapple_store::SaleAlert> {
         self.events.lock().unwrap().iter().filter_map(|e| if let StoreEvent::Sale(s) = e { Some(s.clone()) } else { None }).collect()
     }
+    pub fn more_sales(&self) -> Vec<usize> {
+        self.events.lock().unwrap().iter().filter_map(|e| if let StoreEvent::MoreSales(n) = e { Some(*n) } else { None }).collect()
+    }
     pub fn changed_count(&self) -> usize {
         self.events.lock().unwrap().iter().filter(|e| matches!(e, StoreEvent::Changed(_))).count()
     }
@@ -599,6 +630,9 @@ async fn epic_gql(State(s): S, headers: HeaderMap, axum::Json(body): axum::Json<
     e.log.push(("gql".into(), bearer(&headers), format!("{kw}|{cc}")));
     if bearer(&headers) != e.valid_token {
         return unauthorized();
+    }
+    if !e.search_ok {
+        return StatusCode::FORBIDDEN.into_response();
     }
     let words: Vec<String> = kw.to_lowercase().split_whitespace().map(str::to_string).collect();
     let els: Vec<Value> = e.offers.iter().filter(|o| words.iter().any(|w| o.title.to_lowercase().contains(w.as_str()))).map(|o| epic_el(o, &cc)).collect();

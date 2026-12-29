@@ -16,6 +16,8 @@ use std::time::Duration;
 
 /// How long an on-demand call waits for the network before it answers with what it has.
 const WAIT: Duration = Duration::from_secs(8);
+/// How long the wishlist page leaves Steam alone after a failure (seconds).
+const WISH_RETRY: i64 = 180;
 
 /// Where "Buy" goes.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -44,7 +46,19 @@ impl StoreService {
             let i2 = inner.clone();
             let _ = tokio::task::spawn_blocking(move || i2.itad.refresh_key()).await;
             tokio::time::sleep(Duration::from_secs(20)).await;
+            let mut tidied = 0;
             loop {
+                if now_secs() - tidied >= 86_400 {
+                    tidied = now_secs();
+                    let i2 = inner.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(e) = i2.db.tidy(now_secs()) {
+                            tracing::debug!("store: tidying: {e}");
+                        }
+                        i2.art.tidy();
+                    })
+                    .await;
+                }
                 // The front keeps fresh only while the store has been opened lately: no chatter otherwise.
                 let opened = inner.db.setting::<i64>("store.last_open").ok().flatten().unwrap_or(0);
                 if now_secs() - opened < 7 * 86_400 {
@@ -122,20 +136,22 @@ impl StoreService {
         .await?;
         // Names and prices of what is not cached yet, then tell the UI.
         self.inner.spawn(async move {
+            if now_secs() - i2.wish_failed.load(Ordering::SeqCst) < WISH_RETRY {
+                return;
+            }
             let mark = i2.fetch_mark();
-            let _ = i2.ensure_wishlist(false).await;
+            let list = i2.ensure_wishlist(false).await;
             let ctx = i2.ctx();
             let ids = Inner::wish_steam_ids(&ctx);
-            if !ids.is_empty() {
-                let r = async {
-                    i2.ensure_prices(ctx.cc(), &ids, ttl::PRICE).await?;
-                    i2.ensure_details(ctx.cc(), &ids, ttl::DETAILS).await?;
-                    Ok::<(), Error>(())
-                }
-                .await;
-                if let Err(e) = r {
-                    tracing::debug!("store: wishlist data: {e}");
-                }
+            let r = async {
+                i2.ensure_prices(ctx.cc(), &ids, ttl::PRICE).await?;
+                i2.ensure_details(ctx.cc(), &ids, ttl::DETAILS).await?;
+                list
+            }
+            .await;
+            if let Err(e) = r {
+                tracing::debug!("store: wishlist data: {e}");
+                i2.wish_failed.store(now_secs(), Ordering::SeqCst);
             }
             if i2.fetch_mark() != mark {
                 i2.changed(&["wishlist"], true);
@@ -217,8 +233,7 @@ impl StoreService {
         spawn_blocking_res(move || {
             if on {
                 // Re-arm: the next sale alerts again.
-                let _ = inner.db.clear_sale_seen(&k);
-                let _ = inner.db.clear_sale_seen(&format!("{k}|epic"));
+                let _ = inner.db.rearm_sale(&k);
             }
             inner.db.wish_set_notify(&k, on)
         })
@@ -291,8 +306,8 @@ impl StoreService {
                 let key = k.as_string();
                 spawn_blocking_res(move || {
                     let ctx = inner.ctx();
-                    let o = inner.db.epic_offer(&key).ok().flatten().and_then(|(j, _)| serde_json::from_str::<EpicOffer>(&j).ok()).ok_or(Error::NotFound)?;
-                    Ok(StoreGameDetail { game: inner.epic_game(&ctx, &o), more_like_this: Vec::new() })
+                    let (o, fresh) = inner.epic_stored(&key).ok_or(Error::NotFound)?;
+                    Ok(StoreGameDetail { game: inner.epic_game(&ctx, &o, fresh), more_like_this: Vec::new() })
                 })
                 .await?
             }
@@ -395,7 +410,11 @@ impl StoreService {
             let items = match cached {
                 Some((v, _)) => v,
                 None => {
-                    let v = inner.steam.search(&query, &cc).await?;
+                    // While Steam wants a break a request would wait for its end, up to a quarter of an hour.
+                    if inner.net.steam_blocked() {
+                        return Err(Error::RateLimited);
+                    }
+                    let v = tokio::time::timeout(Duration::from_secs(12), inner.steam.search(&query, &cc)).await.map_err(|_| Error::RateLimited)??;
                     inner.db.kv_set(&key, &v)?;
                     v
                 }
@@ -442,9 +461,10 @@ impl StoreService {
                 out.push(g);
             }
             if ctx.s.stores.epic && f.store != Some(StoreKind::Steam) && !ql.is_empty() {
-                for o in inner.epic_offers() {
+                let (offers, fresh) = inner.epic_offers();
+                for o in offers {
                     if o.title.to_lowercase().contains(&ql) {
-                        let g = inner.epic_game(&ctx, &o);
+                        let g = inner.epic_game(&ctx, &o, fresh);
                         if !g.owned && passes(&g, &f, genre.as_deref(), tag.as_deref(), false, &ctx) {
                             out.push(g);
                         }
@@ -474,9 +494,19 @@ impl StoreService {
         let mut s = s;
         s.display_currency = cur;
         s.itad_key = None;
+        let before = self.inner.settings().display_currency;
         self.inner.db.set_setting("store.settings", &s)?;
+        self.forget_tier(&before)?;
         self.inner.changed(&["settings", "front", "wishlist"], true);
         Ok(self.inner.settings())
+    }
+
+    /// The "Under" limit is an amount of the display currency: in another one it means nothing.
+    fn forget_tier(&self, before: &str) -> Result<()> {
+        if self.inner.settings().display_currency != before {
+            self.inner.db.clear_setting("store.tier")?;
+        }
+        Ok(())
     }
 
     /// The currencies the picker offers: every one with a rate, plus Steam's own.
@@ -500,6 +530,7 @@ impl StoreService {
 
     /// Choose the Steam store country by hand (`None`: back to automatic).
     pub fn region_set(&self, country: Option<String>) -> Result<Region> {
+        let before = self.inner.settings().display_currency;
         match country {
             Some(c) => {
                 if !valid_cc(&c) {
@@ -509,6 +540,7 @@ impl StoreService {
             }
             None => self.inner.db.clear_setting("store.country")?,
         }
+        self.forget_tier(&before)?;
         self.kick();
         self.inner.changed(&["settings", "front"], true);
         Ok(self.inner.region())

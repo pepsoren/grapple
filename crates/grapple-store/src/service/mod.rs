@@ -20,7 +20,7 @@ use crate::secrets::KeyStore;
 use crate::steam::Steam;
 use crate::types::{Library, Region, StoreChanged, StoreEvent, StoreSettings, StoresOn};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 pub use api::*;
@@ -35,6 +35,8 @@ pub mod ttl {
     pub const EPIC_FEED: i64 = 3_600;
     pub const WISHLIST: i64 = 3_600;
     pub const QUOTE: i64 = 21_600;
+    /// A stored Epic price older than this is not shown any more: it could be anything by now.
+    pub const EPIC_TRUST: i64 = 2 * 86_400;
 }
 
 pub struct StoreConfig {
@@ -82,6 +84,10 @@ pub(crate) struct Inner {
     wishlist_busy: AtomicBool,
     last_emit_ms: AtomicI64,
     last_kick: AtomicI64,
+    /// When the wishlist's data last could not be fetched.
+    wish_failed: AtomicI64,
+    /// Counts what background work has written ([`Inner::landed`]).
+    news: AtomicU64,
     /// Background tasks started and not finished (so tests and the cold-build measurement can wait for quiet).
     pending: AtomicUsize,
     /// What Steam's own files said when the service started (re-read by `start`).
@@ -127,6 +133,8 @@ impl StoreService {
             wishlist_busy: AtomicBool::new(false),
             last_emit_ms: AtomicI64::new(0),
             last_kick: AtomicI64::new(0),
+            wish_failed: AtomicI64::new(0),
+            news: AtomicU64::new(0),
             pending: AtomicUsize::new(0),
             detected: RwLock::new(detected),
             handle,
@@ -235,7 +243,7 @@ impl Inner {
         region_of(&self.db, self.lib.as_ref(), d.as_ref())
     }
 
-    /// The country for Epic's feed and prices. Josh's Epic account bills in USD, so US unless set.
+    /// The country for Epic's feed and prices: a saved one, the one the Epic account pays in, else Steam's.
     pub fn epic_country(&self) -> String {
         if let Ok(Some(c)) = self.db.setting::<String>("store.epic_country")
             && valid_cc(&c)
@@ -253,7 +261,7 @@ impl Inner {
         {
             return b.country;
         }
-        "US".into()
+        self.region().country
     }
 
     pub fn default_settings(&self) -> StoreSettings {
@@ -291,12 +299,17 @@ impl Inner {
         self.epic_sources().into_iter().next().unwrap_or_else(|| Arc::new(Unavailable))
     }
 
-    /// A number that moves whenever a request to Steam, Epic, the rates or IsThereAnyDeal went out. Work that
-    /// raises `store-changed` only when it fetched something compares it before and after: the UI refetches on
-    /// every `store-changed`, and a refetch that finds nothing new must not start another round.
+    /// A number that moves whenever background work wrote something new. Work that raises `store-changed` at its
+    /// end compares it before and after: the UI refetches on every `store-changed`, and a refetch that finds
+    /// nothing new (or fails) must not start another round.
     pub fn fetch_mark(&self) -> u64 {
-        let c = self.net.counts();
-        c.steam + c.other
+        self.news.load(Ordering::SeqCst)
+    }
+
+    /// Something new was written to the cache.
+    pub fn landed(&self, sections: &[&str]) {
+        self.news.fetch_add(1, Ordering::SeqCst);
+        self.changed(sections, false);
     }
 
     /// Raise `store-changed`, at most about once a second unless `force`.

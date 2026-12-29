@@ -16,6 +16,8 @@ use std::collections::{HashMap, HashSet};
 const PARALLEL: usize = 3;
 /// Owned games fetched before the displayed ones, so the first picks already know the taste.
 const PROFILE_FIRST: usize = 8;
+/// Sales told one by one; the others share one notification.
+const MAX_ALERTS: usize = 3;
 
 struct ResetOnDrop<'a>(&'a AtomicBool);
 impl Drop for ResetOnDrop<'_> {
@@ -26,6 +28,10 @@ impl Drop for ResetOnDrop<'_> {
 
 fn stale(at: Option<i64>, ttl: i64) -> bool {
     at.is_none_or(|t| now_secs() - t >= ttl)
+}
+
+fn steam_id(key: &str) -> Option<u32> {
+    key.strip_prefix("steam:")?.parse().ok()
 }
 
 impl Inner {
@@ -40,7 +46,9 @@ impl Inner {
         if r.status != 200 {
             return Err(Error::Status(r.status));
         }
-        self.db.kv_set("fx", &fx::parse(&r.text())?)
+        self.db.kv_set("fx", &fx::parse(&r.text())?)?;
+        self.landed(&["front"]);
+        Ok(())
     }
 
     pub async fn ensure_epic_feed(&self, force: bool) -> Result<()> {
@@ -56,22 +64,30 @@ impl Inner {
             // The feed's price is a real Epic price: keep it for "lowest seen" and wishlist alerts.
             self.db.record_price(&o.key(), "epic", &o.original.currency, o.original.minor, o.current.minor, o.discount_pct())?;
         }
-        self.db.kv_set(&key, &offers)
+        self.db.kv_set(&key, &offers)?;
+        self.landed(&["front"]);
+        Ok(())
     }
 
-    /// Mirror Josh's public Steam wishlist (if his Steam account is known) into the wishlist table.
+    /// Mirror the public Steam wishlist of whoever uses Steam here (if known) into the wishlist table.
     pub async fn ensure_wishlist(&self, force: bool) -> Result<()> {
         let Some(sid) = self.lib.steam_id64() else { return Ok(()) };
+        if self.db.wish_use_account(sid)? {
+            self.landed(&["wishlist", "front"]);
+        }
         let at = self.db.kv_get::<u64>("wishlist_sync").ok().flatten().map(|(_, at)| at);
         if !force && !stale(at, ttl::WISHLIST) {
             return Ok(());
         }
+        // No list (a private wishlist, or Steam having a bad moment) is not an empty one: everything stays.
         let items = self.steam.wishlist(sid).await?;
-        let pairs: Vec<(u32, i64)> = items.iter().map(|i| (i.appid, i.added)).collect();
-        let new = self.db.wish_sync_steam(&pairs)?;
+        if let Some(items) = &items {
+            let pairs: Vec<(u32, i64)> = items.iter().map(|i| (i.appid, i.added)).collect();
+            self.db.wish_sync_steam(sid, &pairs)?;
+        }
         self.db.kv_set("wishlist_sync", &sid)?;
-        if !new.is_empty() {
-            self.changed(&["wishlist"], false);
+        if items.is_some() {
+            self.landed(&["wishlist"]);
         }
         Ok(())
     }
@@ -103,7 +119,7 @@ impl Inner {
             let f = self.steam.featured(cc).await?;
             self.prime_prices(cc, &[&f.specials, &f.top_sellers, &f.new_releases]);
             self.db.kv_set(&format!("featured:{cc}"), &f)?;
-            self.changed(&["front"], false);
+            self.landed(&["front"]);
         }
         let q = |filter: &'static str, sort: Option<&'static str>, max: Option<u32>, tags: Vec<u32>, count: u32| SearchQuery { filter: Some(filter), sort_by: sort, max_price: max, tags, count, ..Default::default() };
         let jobs: [(String, SearchQuery); 3] = [
@@ -117,7 +133,7 @@ impl Inner {
             }
             let items = self.steam.search(&query, cc).await?;
             self.put_list(&key, &items)?;
-            self.changed(&["front"], false);
+            self.landed(&["front"]);
         }
         if !fresh("mostplayed") {
             // Popularity only: a failure here is not worth stopping for.
@@ -144,8 +160,12 @@ impl Inner {
             }
             let items = self.steam.search(&SearchQuery { filter: Some("topsellers"), tags: vec![tag], count: 30, ..Default::default() }, cc).await?;
             self.put_list(&key, &items)?;
+            self.landed(&["front"]);
         }
-        self.db.kv_set(&format!("taglists:{cc}"), &ids)?;
+        if self.db.kv_get::<Vec<u32>>(&format!("taglists:{cc}"))?.is_none_or(|(had, _)| had != ids) {
+            self.db.kv_set(&format!("taglists:{cc}"), &ids)?;
+            self.landed(&["front"]);
+        }
         Ok(())
     }
 
@@ -158,12 +178,16 @@ impl Inner {
         if need.is_empty() {
             return Ok(0);
         }
-        let got = self.steam.prices(&need, cc).await?;
+        let mut got = self.steam.prices(&need, cc).await?;
         if let Some(PriceLookup::Priced(p)) = got.values().find(|p| matches!(p, PriceLookup::Priced(_))) {
             let _ = self.db.kv_set(&format!("steam_currency:{cc}"), &p.currency);
         }
+        // Steam says nothing about games it no longer sells here: remembered too, or they are asked for forever.
+        for id in need {
+            got.entry(id).or_insert(PriceLookup::NoPrice);
+        }
         self.db.put_prices(cc, &got)?;
-        self.changed(&["front", "prices"], false);
+        self.landed(&["front", "prices"]);
         Ok(got.len())
     }
 
@@ -236,7 +260,9 @@ impl Inner {
             }
             stored += a.infos.len();
             missing.extend(a.missing);
-            self.changed(&["front"], false);
+            if !a.infos.is_empty() {
+                self.landed(&["front"]);
+            }
         }
         Ok((stored, missing))
     }
@@ -265,7 +291,7 @@ impl Inner {
             match r {
                 Ok(_) => {
                     n += 1;
-                    self.changed(&["front"], false);
+                    self.landed(&["front"]);
                 }
                 Err(Error::RateLimited) => first_err = Some(Error::RateLimited),
                 Err(e) => tracing::debug!("store: details: {e}"),
@@ -325,7 +351,7 @@ impl Inner {
             match r {
                 Ok(_) => {
                     n += 1;
-                    self.changed(&["front"], false);
+                    self.landed(&["front"]);
                 }
                 Err(Error::RateLimited) => first_err = Some(Error::RateLimited),
                 Err(e) => tracing::debug!("store: tags: {e}"),
@@ -401,7 +427,7 @@ impl Inner {
                 None => self.db.put_epic_quote(*id, &country, None)?,
             }
         }
-        self.changed(&["front", "prices"], false);
+        self.landed(&["front", "prices"]);
         Ok(answers.len())
     }
 
@@ -440,13 +466,17 @@ impl Inner {
                         {
                             o.original = q.original.clone();
                             o.current = q.price.clone();
+                            // This price is newer than a giveaway that has ended.
+                            o.free_now = o.free_now.filter(|w| w.is_on(now));
                             self.db.put_epic_offer(&key, &serde_json::to_string(&o)?)?;
                         }
                         let _ = self.db.record_price(&key, "epic", &q.price.currency, q.original.minor, q.price.minor, q.discount);
                         self.db.kv_set(&format!("epicprice:{key}"), &now)?;
                         n += 1;
                     }
-                    self.changed(&["front", "wishlist", "prices"], false);
+                    if n > 0 {
+                        self.landed(&["front", "wishlist", "prices"]);
+                    }
                     return Ok(n);
                 }
                 Err(Error::RateLimited) => return Err(Error::RateLimited),
@@ -642,30 +672,23 @@ impl Inner {
         }
         self.check_sales().await;
         if self.fetch_mark() != mark {
-            self.changed(&["wishlist"], false);
+            self.changed(&["wishlist"], true);
         }
     }
 
     // ------------------------------------------------------------------------------------------ alerts
 
-    /// Alert for wishlisted games that are on sale and were not when last seen. At most three alerts per pass
-    /// (a first sync of a long wishlist must not become a wall of notifications).
+    /// Alert for wishlisted games that are on sale and were not when last seen. At most three alerts per pass and
+    /// one for all the others (a first sync of a long wishlist must not become a wall of notifications). Only what
+    /// was told is remembered as told.
     pub async fn check_sales(&self) {
         let ctx = self.ctx();
         if !ctx.s.wishlist_alerts {
             return;
         }
-        let ids = Inner::wish_steam_ids(&ctx);
-        let mut b = self.batch(&ctx, &ids, HashMap::new());
-        // The stored copy of each wishlisted Epic offer is the freshest (the feed and the price lookups both write it).
-        let feed: HashMap<String, EpicOffer> = self.epic_offers().into_iter().map(|o| (o.key(), o)).collect();
-        let mut offers: HashMap<String, EpicOffer> = HashMap::new();
-        for k in ctx.wish.keys().filter(|k| k.starts_with("epic:")) {
-            let stored = self.db.epic_offer(k).ok().flatten().and_then(|(j, _)| serde_json::from_str::<EpicOffer>(&j).ok());
-            if let Some(o) = stored.or_else(|| feed.get(k).cloned()) {
-                offers.insert(k.clone(), o);
-            }
-        }
+        let epic_cc = self.epic_country();
+        let _ = self.db.adopt_sale_seen(ctx.cc(), &epic_cc);
+        let b = self.batch(&ctx, &Inner::wish_steam_ids(&ctx), HashMap::new());
         struct Hit {
             seen_key: String,
             key: String,
@@ -673,66 +696,70 @@ impl Inner {
             store: StoreKind,
             pct: u32,
             fin: crate::money::Money,
-            fin_minor: i64,
         }
         let mut hits: Vec<Hit> = Vec::new();
+        // A known price: on sale, or the last sale is over. An unknown one says neither.
+        let mut look = |seen_key: String, key: &str, name: &str, store: StoreKind, price: Option<(crate::money::Money, u32)>| match price {
+            Some((fin, pct)) if pct > 0 => hits.push(Hit { seen_key, key: key.into(), name: name.into(), store, pct, fin }),
+            Some(_) => {
+                let _ = self.db.clear_sale_seen(&seen_key);
+            }
+            None => {}
+        };
         let mut rows: Vec<&crate::db::WishRow> = ctx.wish.values().filter(|w| w.notify).collect();
         rows.sort_by(|a, b| a.key.cmp(&b.key));
         for w in rows {
-            if let Some(id) = w.key.strip_prefix("steam:").and_then(|s| s.parse::<u32>().ok()) {
-                if ctx.s.stores.steam {
-                    let name = if b.name(id).is_empty() { w.name.clone() } else { b.name(id) };
-                    match b.steam_price(id) {
-                        Some(p) if p.discount > 0 => {
-                            let fin = from_steam(p.r#final, &p.currency);
-                            hits.push(Hit { seen_key: w.key.clone(), key: w.key.clone(), name: name.clone(), store: StoreKind::Steam, pct: p.discount, fin: ctx.disp(&fin), fin_minor: fin.minor });
-                        }
-                        _ => {
-                            let _ = self.db.clear_sale_seen(&w.key);
-                        }
-                    }
-                    if ctx.s.stores.epic {
-                        let seen_key = format!("{}|epic", w.key);
-                        match b.quotes.get(&id) {
-                            Some(Some(q)) if q.discount > 0 => hits.push(Hit { seen_key, key: w.key.clone(), name, store: StoreKind::Epic, pct: q.discount, fin: ctx.disp(&q.price), fin_minor: q.price.minor }),
-                            _ => {
-                                let _ = self.db.clear_sale_seen(&seen_key);
-                            }
-                        }
-                    }
+            if let Some(id) = steam_id(&w.key) {
+                let name = if b.name(id).is_empty() { w.name.clone() } else { b.name(id) };
+                if !ctx.s.stores.steam || ctx.owns_steam(id, &name) {
+                    continue;
+                }
+                let price = b.steam_price(id).map(|p| (from_steam(p.r#final, &p.currency), p.discount));
+                look(format!("{}@{}", w.key, ctx.cc()), &w.key, &name, StoreKind::Steam, price);
+                if ctx.s.stores.epic {
+                    let quote = b.quotes.get(&id).and_then(Option::as_ref).map(|q| (q.price.clone(), q.discount));
+                    look(format!("{}|epic@{epic_cc}", w.key), &w.key, &name, StoreKind::Epic, quote);
                 }
             } else if ctx.s.stores.epic
-                && let Some(o) = offers.get(&w.key)
+                && let Some((o, fresh)) = self.epic_stored(&w.key)
+                && !ctx.owns_epic(&o)
             {
-                let pct = if o.free_now.is_some() { 100 } else { o.discount_pct() };
-                if pct > 0 {
-                    hits.push(Hit { seen_key: w.key.clone(), key: w.key.clone(), name: o.title.clone(), store: StoreKind::Epic, pct, fin: ctx.disp(&o.current), fin_minor: o.current.minor });
-                } else {
-                    let _ = self.db.clear_sale_seen(&w.key);
-                }
+                // A giveaway that has ended is over, even when today's price is not known.
+                let price = o.price_at(ctx.now, fresh).or_else(|| o.free_now.as_ref().map(|_| (o.original.clone(), 0)));
+                look(format!("{}@{epic_cc}", w.key), &w.key, &o.title, StoreKind::Epic, price);
             }
         }
-        let mut sent = 0;
-        for h in hits {
-            let seen = self.db.sale_seen(&h.seen_key).ok().flatten();
-            if seen.is_some_and(|s| h.fin_minor >= s) {
+        hits.retain(|h| self.db.sale_seen(&h.seen_key).ok().flatten().is_none_or(|told| h.fin.minor < told));
+
+        let mut told: Vec<String> = Vec::new();
+        let mut rest: Vec<Hit> = Vec::new();
+        let mut can_ask = true;
+        for mut h in hits {
+            if told.len() >= MAX_ALERTS {
+                rest.push(h);
                 continue;
             }
-            let _ = self.db.set_sale_seen(&h.seen_key, h.fin_minor);
-            if h.name.is_empty() {
-                // A name for the notification: one details request for this game.
-                if let Some(id) = h.key.strip_prefix("steam:").and_then(|s| s.parse::<u32>().ok())
-                    && self.fetch_detail(ctx.cc(), id).await.is_ok()
-                {
-                    b = self.batch(&ctx, &ids, HashMap::new());
+            // A name for the notification: one details request for this game. Without one it waits for the next pass.
+            if h.name.is_empty()
+                && let Some(id) = steam_id(&h.key)
+            {
+                can_ask = can_ask && self.fetch_detail(ctx.cc(), id).await.is_ok();
+                h.name = self.db.infos(ctx.cc(), &[id]).ok().and_then(|mut m| m.remove(&id)?.0).map(|i| i.name).unwrap_or_default();
+                if h.name.is_empty() || ctx.owns_steam(id, &h.name) {
+                    continue;
                 }
             }
-            let name = if h.name.is_empty() { b.name(h.key.strip_prefix("steam:").and_then(|s| s.parse().ok()).unwrap_or(0)) } else { h.name.clone() };
-            if sent >= 3 || name.is_empty() {
-                continue;
-            }
-            sent += 1;
-            self.emit(StoreEvent::Sale(SaleAlert { key: h.key, name, store: h.store, discount_pct: h.pct, final_price: h.fin }));
+            let _ = self.db.set_sale_seen(&h.seen_key, h.fin.minor);
+            told.push(h.key.clone());
+            self.emit(StoreEvent::Sale(SaleAlert { key: h.key, name: h.name, store: h.store, discount_pct: h.pct, final_price: ctx.disp(&h.fin) }));
+        }
+        rest.retain(|h| !told.contains(&h.key));
+        for h in &rest {
+            let _ = self.db.set_sale_seen(&h.seen_key, h.fin.minor);
+        }
+        let more = rest.iter().map(|h| &h.key).collect::<HashSet<_>>().len();
+        if more > 0 {
+            self.emit(StoreEvent::MoreSales(more));
         }
     }
 

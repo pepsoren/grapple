@@ -1,4 +1,5 @@
-//! Store art: validated keys, URLs worked out on our side, a disk cache that keeps files forever.
+//! Store art: validated keys, URLs worked out on our side, a disk cache that
+//! [`ArtCache::tidy`] keeps from growing without end.
 //!
 //! The UI asks for `grapple://store/<key>/<cover|header|hero|logo|shot{n}>`. Nothing in a request is ever
 //! used to build a path or a URL: the key must match `steam:<digits>` or `epic:<32 hex>:<32 hex>`, the kind is
@@ -20,6 +21,9 @@ const MAX_BYTES: usize = 12 * 1024 * 1024;
 /// How long a 404 is remembered before asking again (seconds).
 const MISS_TTL: i64 = 3 * 86_400;
 pub const MAX_SHOTS: usize = 12;
+/// A picture is fetched anew after this long (seconds), and the cache holds at most this much.
+const KEEP_FOR: u64 = 60 * 86_400;
+const KEEP_BYTES: u64 = 400 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Key {
@@ -256,6 +260,11 @@ impl ArtCache {
         Ok(None)
     }
 
+    /// Delete old pictures, then the oldest ones until the rest fits (blocking). They come back when they are shown.
+    pub fn tidy(&self) {
+        tidy(&self.dir, KEEP_FOR, KEEP_BYTES);
+    }
+
     /// Whether the picture is on disk already (no network).
     pub async fn cached(&self, key_str: &str, kind_str: &str) -> bool {
         match (Key::parse(key_str), Kind::parse(kind_str)) {
@@ -265,9 +274,49 @@ impl ArtCache {
     }
 }
 
+fn tidy(dir: &Path, keep_for: u64, keep_bytes: u64) {
+    let mut files: Vec<(u64, u64, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("steam-") || n.starts_with("epic-")))
+        .filter_map(|e| {
+            let m = e.metadata().ok().filter(|m| m.is_file())?;
+            Some((m.modified().ok()?.elapsed().map_or(0, |d| d.as_secs()), m.len(), e.path()))
+        })
+        .collect();
+    files.sort();
+    let mut total = 0;
+    for (age, len, path) in files {
+        total += len;
+        if age > keep_for || total > keep_bytes {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_pictures_go_and_so_does_what_does_not_fit() {
+        let d = tempfile::tempdir().unwrap();
+        for (name, age) in [("steam-1_cover", 0), ("steam-2_cover", 50), ("epic-a-b_hero", 100), ("steam-3_cover", 1000), ("mine.txt", 5000)] {
+            let f = std::fs::File::create(d.path().join(name)).unwrap();
+            f.set_len(100).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age)).unwrap();
+        }
+        let left = || {
+            let mut v: Vec<String> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        tidy(d.path(), 500, 1000);
+        assert_eq!(left(), ["epic-a-b_hero", "mine.txt", "steam-1_cover", "steam-2_cover"]);
+        tidy(d.path(), 500, 250);
+        assert_eq!(left(), ["mine.txt", "steam-1_cover", "steam-2_cover"], "the oldest goes first");
+    }
 
     #[test]
     fn keys_are_validated() {

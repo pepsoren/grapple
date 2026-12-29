@@ -75,6 +75,10 @@ impl Ctx {
     pub fn owns_steam(&self, id: u32, name: &str) -> bool {
         self.owned_steam.contains(&id) || (!name.is_empty() && self.owned_names.contains(&norm_name(name)))
     }
+
+    pub fn owns_epic(&self, o: &EpicOffer) -> bool {
+        self.owned_ns.contains(&o.namespace) || self.owned_names.contains(&norm_name(&o.title))
+    }
 }
 
 /// Cached lists.
@@ -210,6 +214,7 @@ impl Inner {
             .epic_quotes(&epic_cc, ids)
             .unwrap_or_default()
             .into_iter()
+            .filter(|(_, (_, at))| ctx.now - at < ttl::EPIC_TRUST)
             .map(|(id, (json, _))| (id, json.and_then(|j| serde_json::from_str::<EpicQuote>(&j).ok())))
             .collect();
         Batch {
@@ -346,22 +351,21 @@ impl Inner {
         }
     }
 
-    pub fn epic_game(&self, ctx: &Ctx, o: &EpicOffer) -> StoreGame {
+    /// `fresh`: whether the offer's price is recent enough to show.
+    pub fn epic_game(&self, ctx: &Ctx, o: &EpicOffer, fresh: bool) -> StoreGame {
         let key = o.key();
-        let free_now = o.free_now.is_some();
-        let (original, current) = (ctx.disp(&o.original), ctx.disp(&o.current));
-        let price = StorePrice {
+        let price = o.price_at(ctx.now, fresh).map(|(now, discount_pct)| StorePrice {
             store: StoreKind::Epic,
-            original: original.clone(),
-            final_price: if free_now || o.discount_pct() > 0 { current } else { original },
-            discount_pct: if free_now { 100 } else { o.discount_pct() },
-            native: if free_now || o.discount_pct() > 0 { o.current.clone() } else { o.original.clone() },
+            original: ctx.disp(&o.original),
+            final_price: ctx.disp(&now),
+            discount_pct,
+            native: now,
             url: o.url(),
-        };
+        });
         let u = |k: &str| Some(art_url(&key, k, self.windows_urls));
         let wish = ctx.wish.get(&key);
         StoreGame {
-            owned: ctx.owned_ns.contains(&o.namespace) || ctx.owned_names.contains(&norm_name(&o.title)),
+            owned: ctx.owns_epic(o),
             wishlisted: wish.is_some(),
             notify_on_sale: wish.is_some_and(|w| w.notify),
             similar: Vec::new(),
@@ -380,7 +384,7 @@ impl Inner {
             reviews: None,
             free: false,
             coming_soon: false,
-            prices: vec![price],
+            prices: price.into_iter().collect(),
             key,
             name: o.title.clone(),
         }
@@ -462,9 +466,17 @@ impl Inner {
         to_major(in_steam, steam_cur).round().max(1.0) as u32
     }
 
-    pub fn epic_offers(&self) -> Vec<EpicOffer> {
+    /// The free-games feed, and whether its prices are recent enough to show.
+    pub fn epic_offers(&self) -> (Vec<EpicOffer>, bool) {
         let cc = self.epic_country();
-        self.db.kv_get::<Vec<EpicOffer>>(&format!("epicfeed:{cc}")).ok().flatten().map(|(v, _)| v).unwrap_or_default()
+        let (v, at) = self.db.kv_get::<Vec<EpicOffer>>(&format!("epicfeed:{cc}")).ok().flatten().unwrap_or_default();
+        (v, now_secs() - at < ttl::EPIC_TRUST)
+    }
+
+    /// The stored copy of an Epic offer (the feed and the price lookups both write it), and the same.
+    pub fn epic_stored(&self, key: &str) -> Option<(EpicOffer, bool)> {
+        let (json, at) = self.db.epic_offer(key).ok()??;
+        Some((serde_json::from_str(&json).ok()?, now_secs() - at < ttl::EPIC_TRUST))
     }
 
     /// Scores every candidate game; best first. `price_weight` > 1 favours price (Home picks).
@@ -563,14 +575,15 @@ impl Inner {
         let epic_free = if ctx.s.stores.epic {
             let mut now: Vec<EpicFreeItem> = Vec::new();
             let mut next: Vec<EpicFreeItem> = Vec::new();
-            for o in self.epic_offers() {
-                let g = self.epic_game(ctx, &o);
+            let (offers, fresh) = self.epic_offers();
+            for o in offers {
+                let g = self.epic_game(ctx, &o, fresh);
                 if g.owned {
                     continue;
                 }
-                if let Some(w) = &o.free_now {
+                if let Some(w) = o.free_at(ctx.now) {
                     now.push(EpicFreeItem { game: g, now: true, until: Some(w.until.clone()) });
-                } else if let Some(w) = &o.free_next {
+                } else if let Some(w) = o.free_next.as_ref().filter(|w| w.is_ahead(ctx.now)) {
                     next.push(EpicFreeItem { game: g, now: false, until: Some(w.until.clone()) });
                 }
             }
@@ -609,12 +622,6 @@ impl Inner {
     pub fn wishlist_games(&self, ctx: &Ctx, limit: usize, _lenient: bool) -> Vec<StoreGame> {
         let steam_ids = Self::wish_steam_ids(ctx);
         let b = self.batch(ctx, &steam_ids, HashMap::new());
-        let offers: HashMap<String, EpicOffer> = ctx
-            .wish
-            .keys()
-            .filter(|k| k.starts_with("epic:"))
-            .filter_map(|k| self.db.epic_offer(k).ok().flatten().and_then(|(j, _)| serde_json::from_str::<EpicOffer>(&j).ok()).map(|o| (k.clone(), o)))
-            .collect();
         let mut rows: Vec<&crate::db::WishRow> = ctx.wish.values().collect();
         rows.sort_by(|a, b| b.added_at.cmp(&a.added_at).then_with(|| a.key.cmp(&b.key)));
         let mut games: Vec<StoreGame> = rows
@@ -633,7 +640,7 @@ impl Inner {
                     if !ctx.s.stores.epic {
                         return None;
                     }
-                    offers.get(&w.key).map(|o| self.epic_game(ctx, o))
+                    self.epic_stored(&w.key).map(|(o, fresh)| self.epic_game(ctx, &o, fresh))
                 }
             })
             .collect();

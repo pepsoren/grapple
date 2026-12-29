@@ -411,14 +411,19 @@ impl EpicAccount {
                 _ => to_search.push(g),
             }
         }
-        // First sight of a game: one store search finds the offer and prices it in the same answer.
+        // First sight of a game: one store search finds the offer and prices it in the same answer. If Epic refuses
+        // the search, the games it is known to sell still get their price below: that goes another way.
+        let mut refused = None;
         if !to_search.is_empty() {
             let mut session = self.provider.session().await?;
             for g in to_search {
                 let offers = match self.search(&mut session, &g.name, country).await {
                     Ok(o) => o,
                     Err(Error::RateLimited) => return Err(Error::RateLimited),
-                    Err(e @ Error::Unavailable(_)) => return Err(e),
+                    Err(e @ Error::Unavailable(_)) => {
+                        refused = Some(e);
+                        break;
+                    }
                     Err(e) => {
                         tracing::debug!("store: epic search: {e}");
                         continue;
@@ -442,7 +447,14 @@ impl EpicAccount {
         // Known matches: current prices by offer id.
         if !mapped.is_empty() {
             let offers: Vec<OfferRef> = mapped.iter().map(|(_, o)| o.clone()).collect();
-            let prices = self.prices_by_id(country, &offers).await?;
+            let prices = match self.prices_by_id(country, &offers).await {
+                Err(Error::RateLimited) => return Err(Error::RateLimited),
+                Err(e) => {
+                    refused = Some(e);
+                    HashMap::new()
+                }
+                Ok(p) => p,
+            };
             for (appid, o) in mapped {
                 if let Some(Some(q)) = prices.get(&o) {
                     let mut q = q.clone();
@@ -451,7 +463,10 @@ impl EpicAccount {
                 }
             }
         }
-        Ok(out)
+        match refused {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(out),
+        }
     }
 }
 

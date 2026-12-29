@@ -279,6 +279,8 @@ pub trait Library: Send + Sync + 'static {
 pub enum StoreEvent {
     Changed(StoreChanged),
     Sale(SaleAlert),
+    /// This many more wishlist games went on sale at the same time.
+    MoreSales(usize),
 }
 
 #[cfg(test)]
