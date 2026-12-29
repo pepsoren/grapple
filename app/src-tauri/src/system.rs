@@ -138,19 +138,28 @@ pub fn tail(path: &Path, max: usize) -> std::io::Result<String> {
 /// A game log as it may be copied: the Epic exchange code (`-AUTH_PASSWORD=…`) and anything named like a token is
 /// replaced, in case a game or Proton echoed its command line.
 pub fn redact_secrets(text: &str) -> String {
-    const KEYS: [&str; 5] = ["AUTH_PASSWORD=", "access_token", "refresh_token", "exchange_code", "authorization:"];
+    const KEYS: [&str; 4] = ["auth_password=", "access_token", "refresh_token", "exchange_code"];
+    const HEADER: &str = "authorization:";
     text.lines()
         .map(|line| {
             let mut out = line.to_string();
+            // Everything after "Authorization:" is the secret ("Bearer eyJ…").
+            if let Some(at) = out.to_ascii_lowercase().find(HEADER) {
+                out.truncate(at + HEADER.len());
+                out.push_str(" <hidden>");
+            }
             for key in KEYS {
-                let lower = out.to_ascii_lowercase();
-                let Some(at) = lower.find(&key.to_ascii_lowercase()) else { continue };
-                let start = at + key.len();
-                // Skip `": "`, `=`, spaces before the value; the value ends at whitespace, a quote or a comma.
-                let skip = out[start..].find(|c: char| !matches!(c, '"' | '\'' | ':' | '=' | ' ')).map_or(out.len(), |i| start + i);
-                let end = out[skip..].find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',')).map_or(out.len(), |i| skip + i);
-                if end > skip {
-                    out.replace_range(skip..end, "<hidden>");
+                let mut from = 0;
+                while let Some(at) = out[from..].to_ascii_lowercase().find(key) {
+                    let start = from + at + key.len();
+                    // Skip `": "`, `=`, spaces before the value; the value ends at whitespace, a quote or a comma.
+                    let skip = out[start..].find(|c: char| !matches!(c, '"' | '\'' | ':' | '=' | ' ')).map_or(out.len(), |i| start + i);
+                    let end = out[skip..].find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',')).map_or(out.len(), |i| skip + i);
+                    from = start;
+                    if end > skip {
+                        out.replace_range(skip..end, "<hidden>");
+                        from = skip + "<hidden>".len();
+                    }
                 }
             }
             out
@@ -270,6 +279,8 @@ mod tests {
         assert!(out.contains("-AUTH_PASSWORD=<hidden> -AUTH_TYPE=exchangecode"), "{out}");
         assert!(out.contains("\"access_token\": \"<hidden>\""), "{out}");
         assert!(out.ends_with("plain line\n"));
+        let out = redact_secrets("> Authorization: Bearer eyJabc.def\naccess_token=one access_token=two, refresh_token=\n");
+        assert_eq!(out, "> Authorization: <hidden>\naccess_token=<hidden> access_token=<hidden>, refresh_token=\n");
     }
 
     #[test]

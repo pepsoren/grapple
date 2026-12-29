@@ -57,9 +57,9 @@ thread_local! {
     static VIEW: RefCell<Option<Live>> = const { RefCell::new(None) };
 }
 
-/// Show `nav` in the store window, creating it if needed. Call from an async task (not the main thread): Tauri makes
-/// the window on its event loop and waits for it.
-pub fn show(app: &AppHandle, cfg: Arc<Config>, nav: Nav) -> Result<(), String> {
+/// Show `nav` in the store window, creating it if needed; `done` hears how that went. Call from an async task (not the
+/// main thread): Tauri makes the window on its event loop and waits for it.
+pub fn show(app: &AppHandle, cfg: Arc<Config>, nav: Nav, done: tokio::sync::oneshot::Sender<Result<(), String>>) -> Result<(), String> {
     let window = match app.get_window(WINDOW_LABEL) {
         Some(w) => w,
         None => tauri::window::WindowBuilder::new(app, WINDOW_LABEL)
@@ -69,7 +69,10 @@ pub fn show(app: &AppHandle, cfg: Arc<Config>, nav: Nav) -> Result<(), String> {
             .build()
             .map_err(|e| e.to_string())?,
     };
-    app.run_on_main_thread(move || present(window, cfg, nav)).map_err(|e| e.to_string())
+    app.run_on_main_thread(move || {
+        let _ = done.send(present(window, cfg, nav));
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Close the store window if it is open (its view and browser process go with it). Main thread.
@@ -82,16 +85,15 @@ pub fn close() {
     }
 }
 
-fn present(window: tauri::Window, cfg: Arc<Config>, nav: Nav) {
+fn present(window: tauri::Window, cfg: Arc<Config>, nav: Nav) -> Result<(), String> {
     VIEW.with(|v| {
         let mut slot = v.borrow_mut();
         if slot.is_none() {
             match create(&window, cfg) {
                 Ok(live) => *slot = Some(live),
                 Err(e) => {
-                    tracing::warn!("store window: {e}");
                     let _ = window.destroy();
-                    return;
+                    return Err(e);
                 }
             }
         }
@@ -108,7 +110,8 @@ fn present(window: tauri::Window, cfg: Arc<Config>, nav: Nav) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-    });
+        Ok(())
+    })
 }
 
 fn create(window: &tauri::Window, cfg: Arc<Config>) -> Result<Live, String> {

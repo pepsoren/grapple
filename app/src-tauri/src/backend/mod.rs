@@ -331,10 +331,12 @@ pub struct NamedGame {
 }
 
 impl SourceDto {
-    /// Games and installed games per store, in the page's order (Steam, Epic, added by hand).
+    /// Games and installed games per store, in the page's order (Steam, Epic, added by hand; grapple's own once there
+    /// are any).
     pub fn count(games: &[Game]) -> Vec<SourceDto> {
-        [(Store::Steam, "steam"), (Store::Epic, "epic"), (Store::Manual, "manual")]
+        [(Store::Steam, "steam"), (Store::Epic, "epic"), (Store::Manual, "manual"), (Store::Grapple, "grapple")]
             .into_iter()
+            .filter(|(s, _)| *s != Store::Grapple || games.iter().any(|g| g.store == *s))
             .map(|(s, name)| SourceDto {
                 store: name.into(),
                 games: games.iter().filter(|g| g.store == s).count(),

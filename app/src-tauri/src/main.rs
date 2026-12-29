@@ -14,10 +14,12 @@ mod controllers;
 mod downloads;
 // Game invites: the deep link, what Play means here, the shapes the UI gets (tether's side: tether_svc.rs).
 mod invites;
+mod log;
 #[cfg(feature = "real")]
 mod games;
 #[cfg(feature = "real")]
 mod manual_games;
+mod notify;
 #[cfg(feature = "real")]
 mod nowplaying;
 // "Nothing while I'm playing": notifications held while a game runs.
@@ -34,6 +36,7 @@ mod tether_svc;
 mod windows;
 
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tauri::menu::{Menu, MenuItem};
@@ -47,6 +50,9 @@ pub struct AppState {
     pub started: Instant,
     pub start_hidden: bool,
     pub compact: Mutex<Option<windows::Saved>>,
+    pub normal_size: Mutex<Option<tauri::LogicalSize<f64>>>,
+    /// Quit was chosen while a game runs: go when it closes ([`windows::quit`]).
+    pub quitting: AtomicBool,
     pub shown_at: Mutex<Option<Instant>>,
     perf: bool,
 }
@@ -88,6 +94,60 @@ fn open_invite_link(app: &tauri::AppHandle, id: String) {
     if let Some(state) = app.try_state::<Arc<AppState>>() {
         state.backend.open_invite(id);
     }
+}
+
+/// What other starts of grapple handed over while this one was still opening. `None`: it is open.
+static EARLY: Mutex<Option<Vec<Vec<String>>>> = Mutex::new(Some(Vec::new()));
+
+/// Another start of grapple, with its arguments: an invite link, a game to launch, or just "show yourself".
+fn started_again(app: &tauri::AppHandle, args: Vec<String>) {
+    if let Some(early) = EARLY.lock().unwrap().as_mut() {
+        early.push(args);
+        return;
+    }
+    if let Some(id) = invites::invite_link_arg(&args) {
+        open_invite_link(app, id);
+    } else if let Some(id) = launch_arg(&args) {
+        launch_from_args(app, id);
+    } else if !has_arg(&args, "--hidden") {
+        windows::show_main(app);
+    }
+}
+
+/// Is there a library for the tray icon? Without one, making the icon would end grapple.
+fn tray_possible() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        const NAMES: [&std::ffi::CStr; 4] =
+            [c"libayatana-appindicator3.so.1", c"libappindicator3.so.1", c"libayatana-appindicator3.so", c"libappindicator3.so"];
+        // SAFETY: loads a library by a constant name; it stays loaded for the tray icon.
+        NAMES.iter().any(|n| !unsafe { libc::dlopen(n.as_ptr(), libc::RTLD_LAZY) }.is_null())
+    }
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
+fn make_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Show grapple", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &quit])?;
+    TrayIconBuilder::with_id("grapple")
+        .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+        .tooltip("grapple")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, ev| match ev.id.as_ref() {
+            "show" => windows::show_main(app),
+            "quit" => windows::quit(app),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, ev| {
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
+                windows::toggle_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
 }
 
 /// Variables Grapple's own window needs, set only if the session does not set them already. Only Grapple's
@@ -156,6 +216,7 @@ fn main() {
     // Windows sets nothing for grapple's own window; the session environment is still captured for the games.
     #[cfg(all(feature = "real", not(target_os = "linux")))]
     grapple_launch::env::capture();
+    log::start();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let launch = launch_arg(&args);
     // Started by the desktop's handler for a `grapple://invite/<id>` link: show the window on that invite.
@@ -166,13 +227,7 @@ fn main() {
         // Must be first. A second `grapple` hands its arguments here and exits (also how an invite link reaches the
         // running grapple: the desktop starts `grapple grapple://invite/<id>`).
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            if let Some(id) = invites::invite_link_arg(&argv) {
-                return open_invite_link(app, id);
-            }
-            match launch_arg(&argv) {
-                Some(id) => launch_from_args(app, id),
-                None => windows::show_main(app),
-            }
+            started_again(app, argv);
         }))
         // The `grapple` URL scheme (tauri.conf.json `plugins.deep-link`): installers register it, and on Windows grapple
         // registers itself at start. The links arrive as arguments (above and in `main`), never through a listener here.
@@ -281,12 +336,17 @@ fn main() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            let backend = backend::Backend::new(&handle)?;
+            let backend = backend::Backend::new(&handle).unwrap_or_else(|e| {
+                notify::dialog("grapple can't start", &e.to_string());
+                std::process::exit(1);
+            });
             app.manage(Arc::new(AppState {
                 backend,
                 started: *START.get().unwrap(),
                 start_hidden,
                 compact: Mutex::new(None),
+                normal_size: Mutex::new(None),
+                quitting: AtomicBool::new(false),
                 shown_at: Mutex::new(None),
                 perf: std::env::var_os("GRAPPLE_PERF").is_some(),
             }));
@@ -300,40 +360,37 @@ fn main() {
             if let Some(id) = invite.clone() {
                 app.state::<Arc<AppState>>().backend.open_invite(id);
             }
-            // A Windows build without an installer: point `grapple://` at this program (the current user only). Linux
-            // gets it from the desktop entry (scripts/install-linux.sh, or the package's own).
-            #[cfg(windows)]
-            {
+            let early = EARLY.lock().unwrap().take().unwrap_or_default();
+            for args in early {
+                started_again(&handle, args);
+            }
+            // A Windows build without an installer, or an AppImage: point `grapple://` at this program (the current user
+            // only). Else Linux gets it from the desktop entry (scripts/install-linux.sh, or the package's own).
+            if cfg!(windows) || (cfg!(target_os = "linux") && std::env::var_os("APPIMAGE").is_some()) {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 if let Err(e) = app.deep_link().register_all() {
                     tracing::warn!("could not register the grapple:// links: {e}");
                 }
             }
 
-            let show = MenuItem::with_id(app, "show", "Show grapple", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
-            TrayIconBuilder::with_id("grapple")
-                .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
-                .tooltip("grapple")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, ev| match ev.id.as_ref() {
-                    "show" => windows::show_main(app),
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, ev| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
-                        windows::toggle_main(tray.app_handle());
-                    }
-                })
-                .build(app)?;
+            #[cfg(target_os = "linux")]
+            autostart::repair();
+            // No tray icon is no reason not to start: starting grapple again brings a hidden window back too.
+            if !tray_possible() {
+                tracing::warn!("no tray icon: libayatana-appindicator3 is not installed");
+            } else if let Err(e) = make_tray(app) {
+                tracing::warn!("no tray icon: {e}");
+            }
             Ok(())
         })
         .on_window_event(|window, ev| {
             if let WindowEvent::Focused(on) = ev {
                 controllers::window_focus(window, *on);
+            }
+            if let WindowEvent::Resized(_) = ev
+                && let Some(state) = window.app_handle().try_state::<Arc<AppState>>()
+            {
+                windows::note_size(window, &state);
             }
             // Close = hide: the process keeps tracking playtime and presence. Unless "Closing the window" is set to
             // quit (Settings › General).
@@ -348,7 +405,7 @@ fn main() {
                 if hide {
                     let _ = window.hide();
                 } else {
-                    window.app_handle().exit(0);
+                    windows::quit(window.app_handle());
                 }
             }
         });

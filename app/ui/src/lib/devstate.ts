@@ -19,7 +19,7 @@ export function applyDevState() {
     if (state === 'collection-game') { uiStore.set({ route: 'collection' }); void import('../components/Collection').then(() => (window as unknown as { __pick?: (i: string) => void }).__pick?.(id)) }
     if (state === 'drawer') { select(id); setDrawer(true) }
     if (state === 'palette') openPalette('g')
-    if (state === 'downloads' || state === 'downloads-empty') uiStore.set({ route: 'downloads' })
+    if (state.startsWith('downloads')) uiStore.set({ route: 'downloads' })
     if (state === 'download-settings') openSettings('downloads')
     if (state === 'settings') openSettings((new URLSearchParams(location.search).get('section') ?? 'general') as SettingsSection)
     if (state === 'game-settings') openGameSheet(id, (new URLSearchParams(location.search).get('tab') ?? 'general') as GameSheetTab)

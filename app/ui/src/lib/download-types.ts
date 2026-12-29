@@ -2,7 +2,7 @@
 import type { GameId } from './types'
 
 export type DlStore = 'steam' | 'epic' | 'grapple'
-export type DlState = 'queued' | 'starting' | 'downloading' | 'verifying' | 'installing' | 'paused' | 'done' | 'error'
+export type DlState = 'queued' | 'starting' | 'copying' | 'downloading' | 'verifying' | 'installing' | 'paused' | 'done' | 'error'
 
 export interface DlItem {
   game: GameId
@@ -24,6 +24,8 @@ export interface DlItem {
   canReorder: boolean
   canCancel: boolean
   error?: string
+  /** Why a queued one is not starting, in a few words. */
+  note?: string
   finishedAt?: number
 }
 
@@ -34,6 +36,8 @@ export interface DlSnapshot {
   done: DlItem[]
   pausedAll: boolean
   steamBridge: 'off' | 'on' | 'unavailable' | 'restart-pending'
+  /** Something the player has to do before updates can go on. */
+  notice?: string
 }
 
 export interface InstallTarget {
@@ -49,6 +53,7 @@ export interface InstallTarget {
 export interface InstallPlan {
   game: GameId
   store: DlStore
+  /** Space needed on the drive. */
   sizeBytes: number | null
   targets: InstallTarget[]
   /** Epic on Linux only. */

@@ -17,7 +17,7 @@ use crate::nowplaying::{
 };
 use grapple_core::Db;
 use grapple_tether::{
-    Browser, Error, FriendPresence, GameActivity, GameInvite, GatewayHandle, GameImage, INSTANCE_SETTING_KEY, InviteGame,
+    Browser, Error, FriendPresence, GameActivity, GameArt, GameInvite, GatewayHandle, GameImage, INSTANCE_SETTING_KEY, InviteGame,
     InviteJoin, InviteState, InvitesFrom, Status, Tether, TetherConfig, TetherEvent, TetherUser,
 };
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 const ME_KEY: &str = "tether.me";
@@ -268,13 +268,25 @@ fn resolve_instance(saved: Option<&str>, desktop: Option<&std::path::Path>) -> T
     TetherConfig::new(grapple_tether::DEFAULT_INSTANCE_URL).expect("the default instance is valid")
 }
 
+/// What the player reads when tether cannot be used or signed in to.
+fn player_text(e: &Error) -> String {
+    match e {
+        Error::Keyring(_) => "Can't open this computer's keyring, where the sign-in is kept.".into(),
+        Error::KeyringLocked(_) => "Unlock this computer's keyring to use tether.".into(),
+        e => e.to_string(),
+    }
+}
+
 type Reply = oneshot::Sender<Result<Snapshot, String>>;
 
 enum Cmd {
     Start,
     SignIn(Reply),
     CancelSignIn,
-    SignedIn(Result<TetherUser, Error>),
+    /// Which sign-in it was, and the client it was made with.
+    SignedIn(u64, Arc<Tether>, Result<Option<TetherUser>, Error>),
+    /// The keyring answers now (it did not when grapple asked before).
+    KeyringOpen,
     SignOut(Reply),
     SetInstance(String, Reply),
     Playing(Option<Playing>),
@@ -283,10 +295,13 @@ enum Cmd {
     Resync(u64),
     /// A profile picture finished downloading (or failed): (user id, hash, result).
     Avatar(String, String, Result<(), String>),
+    PicturesCleared,
+    /// The picture of the game with this turn (see [`Actor::publish_game`]) is at tether, or there is none.
+    GameArt(u64, GameArt),
     Shutdown(oneshot::Sender<()>),
     // ---- invites
-    /// After a READY: the invites status and the list (or why not).
-    InvitesLoaded(u64, &'static str, Vec<GameInvite>),
+    /// After a READY: the invites status and the list (`None`: tether did not say, it is asked again).
+    InvitesLoaded(u64, &'static str, Option<Vec<GameInvite>>),
     /// A fresh copy from a REST answer (send, cancel, accept...).
     Upsert(GameInvite),
     /// tether answered 403 50001 to a sign-in without `invites`.
@@ -312,6 +327,7 @@ pub struct TetherService {
     db: Db,
     icon_dir: PathBuf,
     changed: Arc<watch::Sender<()>>,
+    shown: Arc<Notify>,
 }
 
 impl TetherService {
@@ -324,15 +340,25 @@ impl TetherService {
         let (db, icon_dir) = (deps.db.clone(), deps.icon_dir.clone());
         let mut actor = Actor::new(deps, tx.clone(), snap.clone(), avatars.clone());
         actor.inv_snap = invites.clone();
-        let changed = actor.changed.clone();
+        let (changed, shown) = (actor.changed.clone(), actor.shown.clone());
         // The tauri runtime in the app, the test runtime in tests: both are tokio.
         tokio::spawn(actor.run(rx));
-        TetherService { tx, snap, invites, avatars, db, icon_dir, changed }
+        TetherService { tx, snap, invites, avatars, db, icon_dir, changed, shown }
     }
 
     /// Told after every new [`TetherService::snapshot`] and [`TetherService::invites_snapshot`].
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
+    }
+
+    /// The window came up: if the keyring did not open before, ask it again now.
+    pub fn window_shown(&self) {
+        self.shown.notify_waiters();
+    }
+
+    /// The picture files were deleted ("Clear cache"): get them again.
+    pub fn pictures_cleared(&self) {
+        let _ = self.tx.send(Cmd::PicturesCleared);
     }
 
     /// The cached picture of someone in the current snapshot (for `grapple://avatar/<id>`).
@@ -586,9 +612,16 @@ struct Actor {
     gateway: Option<GatewayHandle>,
     pump: Option<JoinHandle<()>>,
     generation: u64,
-    signin_task: Option<JoinHandle<()>>,
+    /// The sign-in now running (see [`Cmd::SignedIn`]), and what cancels it.
+    signin: Option<(u64, oneshot::Sender<()>)>,
+    signin_count: u64,
     signin_waiters: Vec<Reply>,
+    /// Asks a keyring that did not open again and again.
+    keyring_wait: Option<JoinHandle<()>>,
+    shown: Arc<Notify>,
     playing: Option<Playing>,
+    /// Counts what was asked to be published, so a picture that took long is not used for a later game.
+    game_turn: u64,
     library: Vec<LibraryEntry>,
     me: Option<UserDto>,
     /// Who is in the snapshot, for their pictures.
@@ -610,6 +643,8 @@ struct Actor {
     open: Option<OpenState>,
     /// Wakes the actor when the next open invite runs out.
     invites_tick: Option<JoinHandle<()>>,
+    /// Dropped to stop asking for the list again.
+    invites_load: Option<Arc<()>>,
     /// See [`TetherService::changes`].
     changed: Arc<watch::Sender<()>>,
 }
@@ -627,6 +662,16 @@ struct OpenState {
 /// A failed picture is not asked for again for this long (presence changes would otherwise retry every time).
 const AVATAR_RETRY: Duration = Duration::from_secs(300);
 const AVATAR_PARALLEL: usize = 3;
+/// The first wait before the keyring is asked again (doubling up to the last). After a closed unlock window it is
+/// longer: every ask opens that window again.
+const KEYRING_AGAIN: Duration = Duration::from_secs(5);
+const KEYRING_AGAIN_LOCKED: Duration = Duration::from_secs(120);
+const KEYRING_AGAIN_MAX: Duration = Duration::from_secs(600);
+/// The first wait before the invites are asked for again (doubling up to the second).
+const INVITES_AGAIN: Duration = Duration::from_secs(5);
+const INVITES_AGAIN_MAX: Duration = Duration::from_secs(300);
+/// A game goes out without its picture when that is not at tether by then.
+const GAME_ART_WAIT: Duration = Duration::from_secs(10);
 
 impl Actor {
     fn new(deps: Deps, tx: mpsc::UnboundedSender<Cmd>, snap: Arc<RwLock<Snapshot>>, avatars: Arc<AvatarCache>) -> Actor {
@@ -642,9 +687,13 @@ impl Actor {
             gateway: None,
             pump: None,
             generation: 0,
-            signin_task: None,
+            signin: None,
+            signin_count: 0,
             signin_waiters: Vec::new(),
+            keyring_wait: None,
+            shown: Arc::default(),
             playing: None,
+            game_turn: 0,
             library: Vec::new(),
             me,
             me_user: None,
@@ -659,6 +708,7 @@ impl Actor {
             lib_games: Vec::new(),
             open: None,
             invites_tick: None,
+            invites_load: None,
             changed: Arc::new(watch::channel(()).0),
         };
         a.publish(|s| s.instance_url = a_origin(&a.config));
@@ -671,7 +721,10 @@ impl Actor {
                 Cmd::Start => self.start().await,
                 Cmd::SignIn(reply) => self.begin_sign_in(reply),
                 Cmd::CancelSignIn => self.cancel_sign_in(),
-                Cmd::SignedIn(r) => self.signed_in(r).await,
+                Cmd::SignedIn(id, t, r) => self.signed_in(id, t, r).await,
+                // A running sign-in decides it; look again after it.
+                Cmd::KeyringOpen if self.signin.is_some() => self.wait_for_keyring(KEYRING_AGAIN),
+                Cmd::KeyringOpen => self.check_sign_in().await,
                 Cmd::SignOut(reply) => {
                     let r = self.sign_out().await;
                     let _ = reply.send(r);
@@ -693,7 +746,9 @@ impl Actor {
                 Cmd::Gateway(gen_, ev) if gen_ == self.generation => self.on_event(ev).await,
                 Cmd::Resync(gen_) if gen_ == self.generation => self.refresh_friends(),
                 Cmd::Avatar(id, hash, result) => self.avatar_done(id, hash, result),
-                Cmd::Gateway(..) | Cmd::Resync(_) => {}
+                Cmd::PicturesCleared => self.pictures_cleared(),
+                Cmd::GameArt(turn, art) if turn == self.game_turn => self.publish_game_with(art).await,
+                Cmd::Gateway(..) | Cmd::Resync(_) | Cmd::GameArt(..) => {}
                 Cmd::Shutdown(done) => {
                     self.disconnect().await;
                     let _ = done.send(());
@@ -701,7 +756,9 @@ impl Actor {
                 }
                 Cmd::InvitesLoaded(gen_, status, list) if gen_ == self.generation => {
                     self.invites_status = status;
-                    self.book.replace(list);
+                    if let Some(list) = list {
+                        self.book.replace(list);
+                    }
                     self.publish_invites();
                     self.fetch_open();
                 }
@@ -751,8 +808,25 @@ impl Actor {
     fn refresh_friends(&mut self) {
         let presences = self.gateway.as_ref().map(|g| g.friends()).unwrap_or_default();
         self.sync_avatars(&presences);
-        let friends: Vec<FriendDto> = presences.iter().map(|f| friend_dto(f, &self.library, &self.avatars)).collect();
+        let friends = self.friend_dtos(&presences);
         self.publish(|s| s.friends = friends);
+    }
+
+    /// How far tether's clock is ahead of this computer's (ms). What the UI and the games get is on this computer's.
+    fn clock_ahead(&self) -> i64 {
+        self.tether.as_ref().map_or(0, |t| t.api().clock_ahead_ms())
+    }
+
+    fn friend_dtos(&self, presences: &[FriendPresence]) -> Vec<FriendDto> {
+        let ahead = self.clock_ahead() / 1000;
+        let dto = |f| {
+            let mut d = friend_dto(f, &self.library, &self.avatars);
+            if let Some(p) = d.playing.as_mut() {
+                p.since -= ahead;
+            }
+            d
+        };
+        presences.iter().map(dto).collect()
     }
 
     fn remember_me(&mut self, me: Option<TetherUser>) {
@@ -813,8 +887,12 @@ impl Actor {
             Ok(()) => {
                 self.avatars_failed.remove(&key);
                 // Only if this person and picture are still in the snapshot.
-                if self.wanted_avatars.get(&id) == Some(&hash) && self.avatars.mark_ready(&id, &hash) {
-                    self.republish_people();
+                if self.wanted_avatars.get(&id) == Some(&hash) {
+                    if self.avatars.mark_ready(&id, &hash) {
+                        self.republish_people();
+                    } else {
+                        self.avatars_failed.insert(key, Instant::now()); // deleted meanwhile
+                    }
                 }
             }
             Err(why) => {
@@ -829,13 +907,23 @@ impl Actor {
         let me = self.me_user.as_ref().map(|u| user_dto(u, &self.avatars));
         self.me = me.clone();
         let presences = self.gateway.as_ref().map(|g| g.friends()).unwrap_or_default();
-        let friends: Vec<FriendDto> = presences.iter().map(|f| friend_dto(f, &self.library, &self.avatars)).collect();
+        let friends = self.friend_dtos(&presences);
         self.publish(|s| {
             if s.me.is_some() {
                 s.me = me;
             }
             s.friends = friends;
         });
+    }
+
+    /// The files are gone: draw the initials, and download everyone's picture again.
+    fn pictures_cleared(&mut self) {
+        self.avatars.retain(&HashMap::new());
+        self.avatars_failed.clear();
+        self.republish_people();
+        self.publish_invites();
+        let presences = self.gateway.as_ref().map(|g| g.friends()).unwrap_or_default();
+        self.sync_avatars(&presences);
     }
 
     /// Nobody is in the snapshot any more: stop serving pictures.
@@ -854,12 +942,13 @@ impl Actor {
 
     /// (Re)create the client for `self.config` and connect if it holds a sign-in.
     async fn rebuild_tether(&mut self) {
+        self.stop_keyring_wait();
         self.disconnect().await;
         let origin = a_origin(&self.config);
         match (self.deps.make_tether)(self.config.clone()) {
             Err(e) => {
                 self.tether = None;
-                let msg = e.to_string();
+                let msg = player_text(&e);
                 self.publish(|s| {
                     s.instance_url = origin;
                     s.loaded = true;
@@ -869,42 +958,79 @@ impl Actor {
                 });
             }
             Ok(t) => {
-                let t = Arc::new(t);
-                self.tether = Some(t.clone());
-                match t.is_signed_in().await {
-                    Ok(true) => {
-                        self.publish(|s| {
-                            s.instance_url = origin;
-                            s.loaded = true;
-                            s.signed_in = true;
-                            s.error = None;
-                        });
-                        self.connect().await;
-                    }
-                    Ok(false) => self.publish(|s| {
-                        s.instance_url = origin;
-                        s.loaded = true;
-                        s.signed_in = false;
-                        s.connection = "off";
-                        s.error = None;
-                    }),
-                    Err(e) => {
-                        let msg = e.to_string();
-                        self.publish(|s| {
-                            s.instance_url = origin;
-                            s.loaded = true;
-                            s.signed_in = false;
-                            s.connection = "error";
-                            s.error = Some(msg);
-                        });
-                    }
-                }
+                self.tether = Some(Arc::new(t));
+                self.check_sign_in().await;
             }
+        }
+    }
+
+    /// Is a sign-in stored? Then connect. A keyring that does not open is asked again later.
+    async fn check_sign_in(&mut self) {
+        self.stop_keyring_wait();
+        let Some(t) = self.tether.clone() else { return };
+        let origin = a_origin(&self.config);
+        match t.is_signed_in().await {
+            Ok(true) => {
+                self.publish(|s| {
+                    s.instance_url = origin;
+                    s.loaded = true;
+                    s.signed_in = true;
+                    s.error = None;
+                });
+                self.connect().await;
+            }
+            Ok(false) => self.publish(|s| {
+                s.instance_url = origin;
+                s.loaded = true;
+                s.signed_in = false;
+                s.connection = "off";
+                s.error = None;
+            }),
+            Err(e) => {
+                tracing::warn!("tether: could not read the sign-in: {e}");
+                let msg = player_text(&e);
+                self.publish(|s| {
+                    s.instance_url = origin;
+                    s.loaded = true;
+                    s.signed_in = false;
+                    s.connection = "error";
+                    s.error = Some(msg);
+                });
+                self.wait_for_keyring(if matches!(e, Error::KeyringLocked(_)) { KEYRING_AGAIN_LOCKED } else { KEYRING_AGAIN });
+            }
+        }
+    }
+
+    /// Ask the keyring again after `wait`, then less and less often, and at once when the window comes up. In a task
+    /// of its own: an unlock window can stay open for as long as the player likes.
+    fn wait_for_keyring(&mut self, mut wait: Duration) {
+        self.stop_keyring_wait();
+        let Some(t) = self.tether.clone() else { return };
+        let (tx, shown) = (self.tx.clone(), self.shown.clone());
+        self.keyring_wait = Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = shown.notified() => {}
+                }
+                if t.is_signed_in().await.is_ok() {
+                    let _ = tx.send(Cmd::KeyringOpen);
+                    return;
+                }
+                wait = (wait * 2).min(KEYRING_AGAIN_MAX);
+            }
+        }));
+    }
+
+    fn stop_keyring_wait(&mut self) {
+        if let Some(w) = self.keyring_wait.take() {
+            w.abort();
         }
     }
 
     async fn connect(&mut self) {
         let Some(t) = self.tether.clone() else { return };
+        self.stop_keyring_wait();
         self.stop_gateway().await;
         let gw = t.connect();
         self.generation += 1;
@@ -995,7 +1121,7 @@ impl Actor {
                 });
                 return;
             }
-            TetherEvent::Fatal(why) => {
+            TetherEvent::Blocked(why) | TetherEvent::Fatal(why) => {
                 self.publish(|s| {
                     s.connection = "error";
                     s.error = Some(why);
@@ -1015,40 +1141,62 @@ impl Actor {
         let (Some(t), Some(gw)) = (self.tether.clone(), self.gateway.as_ref()) else { return };
         let ready_scopes = gw.scopes();
         let (tx, gen_) = (self.tx.clone(), self.generation);
+        self.book.loading();
+        let wanted = Arc::new(());
+        let still_wanted = Arc::downgrade(&wanted);
+        self.invites_load = Some(wanted);
         tokio::spawn(async move {
-            let scopes = match ready_scopes {
-                Some(s) => s,
-                None => t.scopes().await.unwrap_or_default(),
-            };
-            let (status, list) = if scopes.iter().any(|s| s == "invites") {
-                match t.api().invites(100).await {
-                    Ok(list) => ("ready", list),
-                    Err(Error::NeedsConsent) => ("needs_consent", Vec::new()),
+            let mut wait = INVITES_AGAIN;
+            loop {
+                let scopes = match &ready_scopes {
+                    Some(s) => s.clone(),
+                    None => t.scopes().await.unwrap_or_default(),
+                };
+                let allowed = scopes.iter().any(|s| s == "invites");
+                let answer = if allowed {
+                    t.api().invites(100).await.map(|list| ("ready", list))
+                } else {
+                    t.api().invites_supported().await.map(|yes| (if yes { "needs_consent" } else { "unsupported" }, Vec::new()))
+                };
+                match answer {
+                    Ok((status, list)) => {
+                        let _ = tx.send(Cmd::InvitesLoaded(gen_, status, Some(list)));
+                        return;
+                    }
+                    Err(Error::NeedsConsent) => {
+                        let _ = tx.send(Cmd::InvitesLoaded(gen_, "needs_consent", Some(Vec::new())));
+                        return;
+                    }
+                    Err(Error::SignedOut | Error::NotSignedIn) => return,
                     Err(e) => {
                         tracing::warn!("tether: could not read the invites: {e}");
-                        ("ready", Vec::new())
+                        if allowed {
+                            let _ = tx.send(Cmd::InvitesLoaded(gen_, "ready", None));
+                        }
                     }
                 }
-            } else if t.api().invites_supported().await {
-                ("needs_consent", Vec::new())
-            } else {
-                ("unsupported", Vec::new())
-            };
-            let _ = tx.send(Cmd::InvitesLoaded(gen_, status, list));
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(INVITES_AGAIN_MAX);
+                if still_wanted.strong_count() == 0 {
+                    return;
+                }
+            }
         });
     }
 
     fn invite_changed(&mut self, invite: GameInvite) {
-        if let Some(o) = self.open.as_mut().filter(|o| o.id == invite.id) {
-            o.invite = Some(invite.clone());
-        }
+        let id = invite.id.clone();
         self.book.upsert(invite);
+        if let Some(o) = self.open.as_mut().filter(|o| o.id == id) {
+            o.invite = self.book.get(&id).cloned();
+        }
         self.publish_invites();
     }
 
     fn forget_invites(&mut self) {
         self.invites_status = "off";
         self.book = InviteBook::default();
+        self.invites_load = None;
         // A deep link's invite stays asked for (it loads after the sign-in); what was fetched goes.
         if let Some(o) = self.open.as_mut() {
             *o = OpenState { id: std::mem::take(&mut o.id), ..OpenState::default() };
@@ -1075,11 +1223,12 @@ impl Actor {
     fn open_fetched(&mut self, id: String, r: Result<(GameInvite, Option<InviteJoin>), String>) {
         let Some(o) = self.open.as_mut().filter(|o| o.id == id) else { return };
         o.fetching = false;
+        let now = now_ms() + self.tether.as_ref().map_or(0, |t| t.api().clock_ahead_ms());
         match r {
             Ok((invite, join)) => {
                 // Shown now: tell tether (and the sender) it was seen.
                 let me = self.me.as_ref().map(|m| m.id.clone()).unwrap_or_default();
-                if invite.recipient_id == me && invite.state == InviteState::Sent && invite.is_open(now_ms())
+                if invite.recipient_id == me && invite.state == InviteState::Sent && invite.is_open(now)
                     && let Some(t) = self.tether.clone()
                 {
                     let (tx, id) = (self.tx.clone(), invite.id.clone());
@@ -1090,8 +1239,9 @@ impl Actor {
                     });
                 }
                 o.join = join;
-                o.invite = Some(invite.clone());
+                let id = invite.id.clone();
                 self.book.upsert(invite);
+                o.invite = self.book.get(&id).cloned();
             }
             Err(why) => o.error = Some(why),
         }
@@ -1110,13 +1260,22 @@ impl Actor {
     }
 
     fn publish_invites(&mut self) {
-        let now = now_ms();
+        // The book is on tether's clock; what goes out is on this computer's.
+        let ahead = self.clock_ahead();
+        let now = now_ms() + ahead;
+        let here = |mut d: InviteDto| {
+            d.created_at -= ahead;
+            d.expires_at -= ahead;
+            d.answered_at = d.answered_at.map(|t| t - ahead);
+            d
+        };
         let me = self.me.as_ref().map(|m| m.id.clone()).unwrap_or_default();
         let person = |id: &str| self.person(id);
         let invites = if self.invites_status == "off" { Vec::new() } else { self.book.dtos(&me, now, &person, &self.lib_games) };
+        let invites = invites.into_iter().map(here).collect();
         let open = self.open.as_ref().map(|o| OpenInvite {
             id: o.id.clone(),
-            invite: o.invite.as_ref().map(|i| invite_dto(i, &me, now, &person, &self.lib_games)),
+            invite: o.invite.as_ref().map(|i| here(invite_dto(i, &me, now, &person, &self.lib_games))),
             error: o.error.clone(),
         });
         let snap = InvitesSnapshot { status: self.invites_status, invites, open };
@@ -1139,34 +1298,56 @@ impl Actor {
 
     // ---- now playing
 
+    /// Tell tether what is played now. A picture that must be made and uploaded first is a task of its own, so a slow
+    /// network never holds up the rest; [`Cmd::GameArt`] then finishes this.
     async fn publish_game(&mut self) {
-        let Some(gw) = &self.gateway else { return };
-        let activity = match self.playing.clone() {
-            None => None,
-            Some(p) => Some(match &p.art {
-                ArtSource::Steam(app) => GameActivity::steam(p.name.clone(), *app, p.started_ms()),
-                ArtSource::Files(files) => {
-                    let (db, dir, files, id) = (self.deps.db.clone(), self.deps.icon_dir.clone(), files.clone(), p.game.clone());
-                    let png = tokio::task::spawn_blocking(move || prepare_icon(&db, &id, &files, &dir)).await.ok().flatten();
-                    match png {
-                        Some(png) => GameActivity::with_icon(p.name.clone(), png, p.started_ms()),
-                        None => GameActivity::plain(p.name.clone(), p.started_ms()),
-                    }
-                }
-            }),
+        self.game_turn += 1;
+        if self.gateway.is_none() {
+            return;
+        }
+        let (Some(p), Some(t)) = (&self.playing, self.tether.clone()) else { return self.publish_game_with(GameArt::None).await };
+        let files = match &p.art {
+            ArtSource::Steam(app) => {
+                let art = GameArt::Steam(*app);
+                return self.publish_game_with(art).await;
+            }
+            ArtSource::Files(files) => files.clone(),
         };
+        let (db, dir, id) = (self.deps.db.clone(), self.deps.icon_dir.clone(), p.game.clone());
+        let (tx, turn, gen_) = (self.tx.clone(), self.game_turn, self.generation);
+        tokio::spawn(async move {
+            let upload = tokio::spawn(async move {
+                let png = tokio::task::spawn_blocking(move || prepare_icon(&db, &id, &files, &dir)).await.ok().flatten()?;
+                Some(t.api().ensure_icon(&png).await)
+            });
+            let art = match tokio::time::timeout(GAME_ART_WAIT, upload).await {
+                Ok(Ok(Some(Ok(sha)))) => GameArt::Icon(sha),
+                Ok(Ok(Some(Err(Error::SignedOut | Error::NotSignedIn)))) => {
+                    let _ = tx.send(Cmd::Gateway(gen_, TetherEvent::SignedOut));
+                    return;
+                }
+                Ok(Ok(Some(Err(e)))) => {
+                    tracing::warn!("tether: could not upload the game's picture: {e}");
+                    GameArt::None
+                }
+                _ => GameArt::None,
+            };
+            let _ = tx.send(Cmd::GameArt(turn, art));
+        });
+    }
+
+    async fn publish_game_with(&self, art: GameArt) {
+        let Some(gw) = &self.gateway else { return };
+        let activity = self.playing.as_ref().map(|p| GameActivity { name: p.name.clone(), started_at_ms: p.started_ms(), art });
         if let Err(e) = gw.set_game(activity).await {
             tracing::warn!("tether: could not publish the game: {e}");
-            if matches!(e, Error::SignedOut | Error::NotSignedIn) {
-                let _ = self.tx.send(Cmd::Gateway(self.generation, TetherEvent::SignedOut));
-            }
         }
     }
 
     // ---- sign in / out
 
     fn begin_sign_in(&mut self, reply: Reply) {
-        if self.signin_task.is_some() {
+        if self.signin.is_some() {
             self.signin_waiters.push(reply);
             return;
         }
@@ -1182,15 +1363,20 @@ impl Actor {
         });
         let browser = self.deps.browser.clone();
         let tx = self.tx.clone();
-        self.signin_task = Some(tokio::spawn(async move {
-            let r = t.sign_in(&*browser).await;
-            let _ = tx.send(Cmd::SignedIn(r));
-        }));
+        self.signin_count += 1;
+        let id = self.signin_count;
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        self.signin = Some((id, cancel));
+        tokio::spawn(async move {
+            let r = t.sign_in_or_cancel(&*browser, async { drop(cancelled.await) }).await;
+            let _ = tx.send(Cmd::SignedIn(id, t, r));
+        });
     }
 
+    /// Stop waiting at once. The task goes on until nothing of the sign-in is left behind.
     fn cancel_sign_in(&mut self) {
-        if let Some(t) = self.signin_task.take() {
-            t.abort();
+        if let Some((_, cancel)) = self.signin.take() {
+            let _ = cancel.send(());
             for w in self.signin_waiters.drain(..) {
                 let _ = w.send(Err("Sign-in cancelled".into()));
             }
@@ -1198,13 +1384,28 @@ impl Actor {
         }
     }
 
-    async fn signed_in(&mut self, r: Result<TetherUser, Error>) {
-        if self.signin_task.take().is_none() {
-            return; // cancelled meanwhile
+    async fn signed_in(&mut self, id: u64, t: Arc<Tether>, r: Result<Option<TetherUser>, Error>) {
+        if self.signin.as_ref().map(|(now, _)| *now) != Some(id) {
+            // Cancelled, but it was already done.
+            if let Ok(me) = r {
+                if self.gateway.is_some() && self.tether.as_ref().is_some_and(|now| Arc::ptr_eq(now, &t)) {
+                    // It took the place of the sign-in in use, which is gone: go on with the new one.
+                    if me.is_some() {
+                        self.remember_me(me);
+                    }
+                    self.connect().await;
+                } else {
+                    tokio::spawn(async move { t.sign_out(None).await });
+                }
+            }
+            return;
         }
+        self.signin = None;
         match r {
             Ok(user) => {
-                self.remember_me(Some(user));
+                if user.is_some() {
+                    self.remember_me(user); // else the first READY says it
+                }
                 self.publish(|s| {
                     s.signing_in = false;
                     s.signed_in = true;
@@ -1217,7 +1418,7 @@ impl Actor {
                 }
             }
             Err(e) => {
-                let msg = e.to_string();
+                let msg = player_text(&e);
                 self.publish(|s| {
                     s.signing_in = false;
                     s.error = Some(msg.clone());
@@ -1231,6 +1432,7 @@ impl Actor {
 
     async fn sign_out(&mut self) -> Result<Snapshot, String> {
         self.cancel_sign_in();
+        self.stop_keyring_wait();
         let gateway = {
             if let Some(p) = self.pump.take() {
                 p.abort();
@@ -1290,25 +1492,59 @@ fn now_ms() -> i64 {
 #[derive(Debug, Default)]
 pub struct InviteBook {
     list: Vec<GameInvite>,
+    /// While tether's list is on its way: the invites that changed since it was asked for.
+    fresh: Option<HashSet<String>>,
 }
 
 /// tether lists at most 100.
 const BOOK_MAX: usize = 100;
 
+/// An answer to an earlier request can come after a newer event: an invite only ever goes sent, seen, ended.
+fn goes_back(old: InviteState, new: InviteState) -> bool {
+    let step = |s| match s {
+        InviteState::Sent => 0,
+        InviteState::Seen => 1,
+        _ => 2,
+    };
+    old != InviteState::Unknown && step(new) < step(old)
+}
+
 impl InviteBook {
-    /// tether's list (after a READY).
+    /// tether's list was asked for.
+    fn loading(&mut self) {
+        self.fresh = Some(HashSet::new());
+    }
+
+    /// tether's list (after a READY). What changed while it was on its way stays.
     pub fn replace(&mut self, list: Vec<GameInvite>) {
-        self.list = list;
+        let fresh = self.fresh.take().unwrap_or_default();
+        for i in std::mem::replace(&mut self.list, list) {
+            if fresh.contains(&i.id) {
+                self.put(i);
+            }
+        }
         self.sort();
     }
 
     /// A created or changed invite (an event or a REST answer): replaces the copy with its id.
     pub fn upsert(&mut self, invite: GameInvite) {
+        if let Some(fresh) = &mut self.fresh {
+            fresh.insert(invite.id.clone());
+        }
+        self.put(invite);
+        self.sort();
+    }
+
+    fn put(&mut self, invite: GameInvite) {
         match self.list.iter_mut().find(|i| i.id == invite.id) {
+            Some(old) if goes_back(old.state, invite.state) => {}
             Some(old) => *old = invite,
             None => self.list.push(invite),
         }
-        self.sort();
+    }
+
+    fn get(&self, id: &str) -> Option<&GameInvite> {
+        self.list.iter().find(|i| i.id == id)
     }
 
     fn sort(&mut self) {
@@ -1348,6 +1584,10 @@ pub fn invite_dto(i: &GameInvite, me: &str, now: i64, person: &dyn Fn(&str) -> P
 fn a_origin(c: &TetherConfig) -> String {
     c.origin().to_string()
 }
+
+#[cfg(test)]
+#[path = "../../../crates/grapple-tether/tests/common/mod.rs"]
+mod fake_tether;
 
 #[cfg(test)]
 mod tests {
@@ -1510,6 +1750,14 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(dir.join("avatars")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(files, vec!["42-h2.webp".to_string()]);
 
+        // "Clear cache" deleted the files: the initial is drawn, and the picture downloaded again
+        std::fs::remove_dir_all(dir.join("avatars")).unwrap();
+        a.pictures_cleared();
+        assert_eq!(snap.read().unwrap().me.as_ref().unwrap().avatar, None);
+        let Cmd::Avatar(id, hash, r) = next_cmd(&mut rx).await else { panic!("a download result") };
+        a.avatar_done(id, hash, r);
+        assert!(snap.read().unwrap().me.as_ref().unwrap().avatar.is_some());
+
         // signing out: nobody is served any more
         a.forget_people();
         assert_eq!(avatars.file("42"), None);
@@ -1583,6 +1831,167 @@ mod tests {
             book.upsert(invite(&format!("{}", 1000 + i), "100", "200", ("steam:730", "x"), "sent", T1, END));
         }
         assert_eq!(book.list.len(), BOOK_MAX);
+    }
+
+    #[test]
+    fn a_late_answer_never_takes_an_invite_back() {
+        let one = |id: &str, state: &str| invite(id, "100", "200", ("steam:730", "Counter-Strike 2"), state, T0, END);
+        let states = |b: &InviteBook| b.list.iter().map(|i| (i.id.clone(), i.state.as_str())).collect::<HashMap<_, _>>();
+        let mut book = InviteBook::default();
+        for (new, shown) in [("sent", "sent"), ("seen", "seen"), ("sent", "seen"), ("accepted", "accepted"), ("seen", "accepted"), ("sent", "accepted")] {
+            book.upsert(one("1", new));
+            assert_eq!(states(&book)["1"], shown, "after {new}");
+        }
+        // tether's list was asked for before these two happened; what it no longer has goes.
+        book.upsert(one("old", "expired"));
+        book.loading();
+        book.upsert(one("2", "accepted"));
+        book.upsert(one("3", "sent"));
+        book.replace(vec![one("1", "accepted"), one("2", "sent")]);
+        assert_eq!(states(&book), HashMap::from([("1".into(), "accepted"), ("2".into(), "accepted"), ("3".into(), "sent")]));
+    }
+
+    // -------------------------------------------------------------------------- against the fake tether
+
+    use super::fake_tether::{Fake, FakeBrowser, ServerCmd};
+
+    fn service(fake: &Fake, dir: &Path) -> TetherService {
+        let origin = fake.origin();
+        TetherService::spawn(Deps {
+            db: Db::open_in_memory().unwrap(),
+            make_tether: Arc::new(move |_| Tether::new(TetherConfig::new(&origin)?, Arc::new(MemoryStore::new()))),
+            browser: Arc::new(FakeBrowser::new(fake.origin())),
+            emit: Arc::new(|_| {}),
+            icon_dir: dir.join("icons"),
+            avatar_dir: dir.join("avatars"),
+            desktop_settings: None,
+            emit_invites: Arc::new(|_| {}),
+            play: Arc::new(|_| {}),
+        })
+    }
+
+    async fn until(what: &str, f: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !f() {
+            assert!(t.elapsed() < Duration::from_secs(10), "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn signed_in(fake: &Fake, dir: &Path) -> TetherService {
+        let svc = service(fake, dir);
+        svc.start();
+        svc.sign_in().await.unwrap();
+        until("tether", || svc.snapshot().connection == "online" && svc.invites_snapshot().status == "ready").await;
+        svc
+    }
+
+    fn iso(ms: i64) -> String {
+        chrono::DateTime::from_timestamp_millis(ms).unwrap().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    }
+
+    #[tokio::test]
+    async fn a_wrong_clock_here_does_not_end_an_invite() {
+        let (fake, tmp) = (Fake::start().await, tempfile::tempdir().unwrap());
+        // This computer is twenty minutes fast: for its own clock, the invite ended ten minutes ago.
+        let fast = 20 * 60_000;
+        fake.with(|s| s.clock_ahead_ms = -fast);
+        let ends = now_ms() + 10 * 60_000;
+        fake.seed_invite("111", "200", "100", "sent", &iso(ends - fast), None);
+        let svc = signed_in(&fake, tmp.path()).await;
+        let i = svc.invites_snapshot().invites[0].clone();
+        assert_eq!(i.state, "sent");
+        assert!((i.expires_at - ends).abs() < 3_000, "its end is given on this computer's clock");
+        svc.shutdown(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn invites_stay_when_tether_cannot_list_them() {
+        let (fake, tmp) = (Fake::start().await, tempfile::tempdir().unwrap());
+        fake.seed_invite("111", "200", "100", "sent", "2099-01-01T00:00:00.000Z", None);
+        let svc = signed_in(&fake, tmp.path()).await;
+        assert_eq!(svc.invites_snapshot().invites.len(), 1);
+        fake.with(|s| s.invites_down = true);
+        fake.cmd(ServerCmd::Close(4009));
+        fake.until("a new session", |s| s.identifies.len() == 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let now = svc.invites_snapshot();
+        assert_eq!((now.status, now.invites.len()), ("ready", 1));
+        svc.shutdown(Duration::from_secs(5)).await;
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_hangs_holds_up_nothing_else() {
+        let (fake, tmp) = (Fake::start().await, tempfile::tempdir().unwrap());
+        let svc = signed_in(&fake, tmp.path()).await;
+        fake.with(|s| s.icons_hang = true);
+        let cover = tmp.path().join("cover.png");
+        image::RgbaImage::from_pixel(80, 120, image::Rgba([200, 30, 30, 255])).save(&cover).unwrap();
+        svc.set_playing(Some(Playing { game: GameId("epic:Sugar".into()), name: "Rocket League".into(), started_at: now_ms() / 1000, art: ArtSource::Files(vec![cover]) }));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let out = tokio::time::timeout(Duration::from_secs(5), svc.sign_out()).await.expect("signing out does not wait for the picture");
+        assert!(!out.unwrap().signed_in);
+    }
+
+    #[tokio::test]
+    async fn cancel_right_after_the_yes_leaves_no_sign_in() {
+        let (fake, tmp) = (Fake::start().await, tempfile::tempdir().unwrap());
+        fake.with(|s| s.me_hangs = true);
+        let svc = service(&fake, tmp.path());
+        svc.start();
+        let waiting = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.sign_in().await }
+        });
+        fake.until("the code is traded", |s| s.token_grants.len() == 1).await;
+        svc.cancel_sign_in();
+        assert!(waiting.await.unwrap().unwrap_err().contains("cancelled"));
+        fake.until("tether drops it", |s| s.revoked.len() == 1).await;
+        assert!(!svc.snapshot().signed_in);
+        // And the next one is not mixed up with it.
+        fake.with(|s| s.me_hangs = false);
+        assert!(svc.sign_in().await.unwrap().signed_in);
+        svc.shutdown(Duration::from_secs(5)).await;
+    }
+
+    /// Still locked when grapple starts with the desktop.
+    #[derive(Default)]
+    struct LateKeyring(std::sync::atomic::AtomicBool);
+    impl grapple_tether::TokenStore for LateKeyring {
+        fn load(&self) -> grapple_tether::Result<Option<grapple_tether::StoredTokens>> {
+            if self.0.load(std::sync::atomic::Ordering::SeqCst) { Ok(None) } else { Err(Error::KeyringLocked("locked".into())) }
+        }
+        fn save(&self, _: &grapple_tether::StoredTokens) -> grapple_tether::Result<()> {
+            Ok(())
+        }
+        fn clear(&self) -> grapple_tether::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_locked_keyring_is_asked_again_when_the_window_comes_up() {
+        let ring = Arc::new(LateKeyring::default());
+        let (svc, tmp) = (ring.clone(), tempfile::tempdir().unwrap());
+        let svc = TetherService::spawn(Deps {
+            db: Db::open_in_memory().unwrap(),
+            make_tether: Arc::new(move |c| Tether::new(c, svc.clone())),
+            browser: Arc::new(NoBrowser),
+            emit: Arc::new(|_| {}),
+            icon_dir: tmp.path().join("icons"),
+            avatar_dir: tmp.path().join("avatars"),
+            desktop_settings: None,
+            emit_invites: Arc::new(|_| {}),
+            play: Arc::new(|_| {}),
+        });
+        svc.start();
+        until("the first look", || svc.snapshot().connection == "error").await;
+        assert!(svc.snapshot().error.unwrap().contains("keyring"));
+        tokio::time::sleep(Duration::from_millis(50)).await; // the task that waits for the window is up
+        ring.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        svc.window_shown();
+        until("the second look", || svc.snapshot().connection == "off").await;
+        assert_eq!(svc.snapshot().error, None);
     }
 
     #[tokio::test]

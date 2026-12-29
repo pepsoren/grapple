@@ -252,6 +252,7 @@ impl Backend {
                 }
             }
             let _ = me.app.emit("launch-event", LaunchEvent::Exited { game: game.id.clone(), ended_at: ended });
+            crate::windows::games_closed(&me.app);
             let _ = me.app.emit("games-changed", ());
         });
         Ok(())
@@ -304,9 +305,13 @@ impl Backend {
         self.state.lock().unwrap().game_settings.get(id).cloned().unwrap_or_default()
     }
 
-    pub fn set_game_settings(&self, id: &str, s: GameSettings) {
+    pub fn set_game_settings(&self, id: &str, s: GameSettings) -> Result<()> {
         self.state.lock().unwrap().game_settings.insert(id.to_string(), s);
+        Ok(())
     }
+
+    /// The window came up (the real backend may look for games again).
+    pub fn shown(&self) {}
 
     /// Called once the window is up. The real backend starts the background rescan here; the mock starts its
     /// SIMULATED download queue.
@@ -350,7 +355,7 @@ impl Backend {
         if let Some(p) = proton.filter(|_| id.starts_with("epic:")) {
             let mut gs = self.get_game_settings(id);
             gs.proton = Some(p);
-            self.set_game_settings(id, gs);
+            self.set_game_settings(id, gs)?;
         }
         let (name, art) = self.dl_art(id);
         self.downloads.install_start(id, target_dir, name, art)
@@ -365,8 +370,7 @@ impl Backend {
         tokio::time::sleep(std::time::Duration::from_millis(800)).await;
         let mut gs = self.get_game_settings(id);
         gs.eos_overlay = on;
-        self.set_game_settings(id, gs);
-        Ok(())
+        self.set_game_settings(id, gs)
     }
 
     /// MOCK: no picked art, and picking does nothing.

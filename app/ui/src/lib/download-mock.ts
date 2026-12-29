@@ -41,6 +41,8 @@ const strip = (i: DlItem & { base?: number }): DlItem => { const { base: _b, ...
 export function snapshot(): DlSnapshot {
   // ?state=downloads-empty: the empty page.
   if (new URLSearchParams(location.search).get('state') === 'downloads-empty') return { queued: [], updates: [], done: [], pausedAll: false, steamBridge: 'off' }
+  if (new URLSearchParams(location.search).get('state') === 'downloads-copying')
+    return { active: active && { ...strip(active), state: 'copying' }, queued: queued.map((q, i) => ({ ...strip(q), note: i ? undefined : 'No connection, trying again' })), updates: [], done: [], pausedAll: false, steamBridge: 'on', notice: 'Epic sign-in expired, sign in again in Heroic' }
   return { active: active && strip(active), queued: queued.map(strip), updates: updates.map(strip), done, pausedAll, steamBridge: settings.steamBridge ? 'on' : 'off' }
 }
 

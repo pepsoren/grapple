@@ -7,9 +7,9 @@ use futures_util::future::BoxFuture;
 use grapple_download::{Config, DlSnapshot, Downloads, GameInfo, Host, ProtonChoice};
 use grapple_launch::Launcher;
 use grapple_launch::proc::ProcFs;
+use grapple_launch::steam::OurSteam;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -78,6 +78,10 @@ impl Host for DlHost {
         tauri::async_runtime::spawn(async move { state.backend.installed(&id).await });
     }
 
+    fn game_running(&self, id: &str) -> bool {
+        self.launcher.running().iter().any(|(g, _)| g.0 == id)
+    }
+
     fn steam_game_running(&self) -> bool {
         self.launcher.running().iter().any(|(g, _)| g.0.starts_with("steam:"))
     }
@@ -89,11 +93,14 @@ impl Host for DlHost {
 
     fn restart_steam(&self) -> BoxFuture<'static, grapple_download::Result<()>> {
         let steam = self.launcher.settings().steam.clone();
+        let ours = self.launcher.our_steam().clone();
         Box::pin(async move {
             let fs = ProcFs::default();
             if !steam.is_running(&fs) {
                 return Ok(());
             }
+            // A Steam the player opened stays theirs after the restart: grapple does not close it later.
+            let ours = if ours.is_running(&steam, &fs) { ours } else { OurSteam::default() };
             steam.shutdown(&fs)?;
             let t = Instant::now();
             while steam.is_running(&fs) {
@@ -103,7 +110,7 @@ impl Host for DlHost {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             // Hidden again, the way "Keep Steam ready" starts it.
-            steam.start_ready(&fs, &AtomicBool::new(false)).await?;
+            steam.start_ready(&fs, &ours).await?;
             Ok(())
         })
     }

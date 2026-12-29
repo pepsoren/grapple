@@ -26,6 +26,8 @@ use tokio::sync::mpsc;
 const SETTINGS_KEY: &str = "app.settings";
 /// Unix seconds of the last finished rescan (Settings › Library › Rescan libraries).
 const LAST_SCAN_KEY: &str = "app.last_scan";
+/// Bringing the window up looks for games again when the last look is older than this.
+const SCAN_AGAIN: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 fn game_settings_key(id: &str) -> String {
     format!("app.game_settings.{id}")
@@ -113,6 +115,27 @@ fn tether_factory() -> Arc<dyn Fn(TetherConfig) -> grapple_tether::Result<Tether
     }
 }
 
+/// Open the library's database. A damaged one is put aside and a new one made (`tell` says so); an error is a text for
+/// the person.
+fn open_library(path: &std::path::Path, tell: impl FnOnce(&str, &str)) -> Result<Db> {
+    use grapple_core::db::OpenProblem;
+    let e = match Db::open(path) {
+        Ok(db) => return Ok(db),
+        Err(e) => e,
+    };
+    tracing::error!("{}: {e}", path.display());
+    let folder = path.parent().unwrap_or(path).display();
+    match e.open_problem() {
+        OpenProblem::Damaged => {
+            let (db, old) = Db::set_aside_and_open(path).with_context(|| format!("Your library file is damaged and can't be replaced. It is in {folder}"))?;
+            tell("Your library file was damaged", &format!("grapple made a new one and kept what it could still read. The old file is here:\n{}", old.display()));
+            Ok(db)
+        }
+        OpenProblem::NewerVersion => Err(anyhow!("A newer grapple was used on this computer. Install the newest one to open your library.")),
+        OpenProblem::Unreachable => Err(anyhow!("Your library can't be opened. Check that the disk isn't full and that grapple may write here:\n{folder}")),
+    }
+}
+
 #[derive(Clone)]
 pub struct Backend {
     app: AppHandle,
@@ -127,25 +150,28 @@ pub struct Backend {
     downloads: Option<grapple_download::Downloads>,
     /// Grapple's own games (they need the downloads service).
     games: Option<Games>,
+    /// When the stores were last looked through. None: not yet in this run.
+    scanned: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 impl Backend {
     pub fn new(app: &AppHandle) -> Result<Backend> {
-        let db = Db::open_default().context("open the Grapple database")?;
+        // Said once grapple is up: the open message lets the page load, and the page needs the rest of this first.
+        let tell = |title: &str, text: &str| {
+            let (app, title, text) = (app.clone(), title.to_string(), text.to_string());
+            std::thread::spawn(move || app.run_on_main_thread(move || crate::notify::dialog(&title, &text)));
+        };
+        let db = open_library(&grapple_core::db::default_db_path()?, tell)?;
         let app_settings: Settings = db.setting(SETTINGS_KEY).ok().flatten().unwrap_or_default();
         let manual = manual_games::load(&db);
         let cached = manual_games::merge(db.games().unwrap_or_default(), &manual);
         let mut ls = LaunchSettings::default();
         apply_defaults(&app_settings, &mut ls); // keep_steam_ready: spawn_watcher starts Steam hidden when it is on
         crate::quiet::gate().set_on(app_settings.quiet_while_playing);
-        let maps = launch_maps(&db, &cached, &manual, &app_settings);
-        ls.close_steam_per_game = maps.close_steam_per_game;
-        ls.wrappers = maps.wrappers;
-        ls.proton_per_game = maps.proton;
-        ls.pad_mode_per_game = maps.pad_mode;
-        ls.manual = maps.manual;
+        // The same files the scan and the downloads read (Heroic may be a Flatpak, or legendary on its own).
+        let places = crate::downloads::places();
+        (ls.heroic_dir, ls.legendary_dir) = (places.heroic_dir, places.legendary_dir);
         let launcher = Launcher::new(db.clone(), ls);
-        launcher.set_known_games(&cached);
 
         let handle = app.clone();
         // Play pressed on an invite's card in tether: handled below, once the backend exists.
@@ -187,7 +213,9 @@ impl Backend {
                 let _ = emit_to.emit("game-link", s);
             })
         });
-        let me = Backend { app: app.clone(), db, launcher, events: tx.clone(), art_v: Arc::new(std::sync::RwLock::new(art_v)), art, names, tether, downloads, games };
+        let me = Backend { app: app.clone(), db, launcher, events: tx.clone(), art_v: Arc::new(std::sync::RwLock::new(art_v)), art, names, tether, downloads, games, scanned: Default::default() };
+        me.sync_launch_settings(&cached);
+        me.launcher.set_known_games(&cached);
         me.tether.set_library(&cached, &me.offered(&cached));
 
         // Every LaunchEvent from the launcher (and from its /proc watcher) goes to the UI as `launch-event`,
@@ -207,6 +235,9 @@ impl Backend {
                 if let LaunchEvent::Running { .. } | LaunchEvent::Exited { .. } = &ev {
                     let exited = if let LaunchEvent::Exited { game, .. } = &ev { Some(game) } else { None };
                     let playing = be.launcher.running().iter().any(|(g, _)| Some(g) != exited);
+                    if !playing {
+                        crate::windows::games_closed(&be.app);
+                    }
                     let held = crate::quiet::gate().set_playing(playing);
                     for (title, body) in held {
                         crate::store::send_desktop(title, body);
@@ -222,11 +253,20 @@ impl Backend {
                 let _ = be.app.emit("launch-event", &ev);
             }
         });
+        if let Some(dl) = me.downloads.clone() {
+            // A Steam that still has something to download is not closed after a game.
+            me.launcher.set_steam_downloads(move || {
+                use grapple_download::DlState;
+                let s = dl.snapshot();
+                s.active.iter().chain(&s.queued).any(|i| i.game.starts_with("steam:") && !matches!(i.state, DlState::Paused | DlState::Done | DlState::Error))
+            });
+        }
         me.launcher.spawn_watcher(tx);
 
         // GAME_INVITE_PLAY: Josh pressed Play in tether, so grapple acts at once (no question): launch the game if
-        // it is installed here, else the install sheet or the store page. Several computers of his may all get
-        // it; v1 acts on each (only the one with the game installed starts it; the others only show a sheet).
+        // it is installed here, else the install sheet or the store page. Every computer of his where
+        // grapple runs gets it, and tether does not say which one he is at: each one that has the game installed
+        // starts it, the others show a sheet.
         let be = me.clone();
         tauri::async_runtime::spawn(async move {
             while let Some(r) = play_rx.recv().await {
@@ -247,6 +287,14 @@ impl Backend {
                 tracing::warn!("rescan failed: {e}");
             }
         });
+    }
+
+    /// The window came up. Games installed elsewhere meanwhile, or on a drive that was not there yet, show up.
+    pub fn shown(&self) {
+        self.tether.window_shown();
+        if self.scanned.lock().unwrap().is_some_and(|at| at.elapsed() > SCAN_AGAIN) {
+            self.start();
+        }
     }
 
     /// Close the tether connection cleanly (tether then forgets the session and the game). Called at exit.
@@ -392,22 +440,24 @@ impl Backend {
     }
 
     pub async fn rescan(&self) -> Result<()> {
+        *self.scanned.lock().unwrap() = Some(std::time::Instant::now());
         let me = self.clone();
         tauri::async_runtime::spawn_blocking(move || -> Result<()> {
             let res = scan_all(&ScanConfig::detect());
             for w in &res.warnings {
                 tracing::info!("scan: {w}");
             }
-            me.db.replace_games(&res.games)?;
+            // A store that could not be read says nothing about its games: they stay as they are.
+            me.db.replace_games_except(&res.games, &res.unread())?;
             if let Some(g) = &me.games {
                 g.sync_library()?;
             }
             let all = me.all_games()?;
             *me.art_v.write().unwrap() = me.art.update(&all);
             *me.names.write().unwrap() = all.iter().map(|g| (g.id.0.clone(), g.name.clone())).collect();
+            me.sync_launch_settings(&all); // first: the watcher knows hand-added games from these settings
             me.launcher.set_known_games(&all);
             me.tether.set_library(&all, &me.offered(&all));
-            me.sync_launch_settings(&all);
             let _ = me.db.set_setting(LAST_SCAN_KEY, &now_secs());
             Ok(())
         })
@@ -452,12 +502,13 @@ impl Backend {
         self.db.setting(&game_settings_key(id)).ok().flatten().unwrap_or_default()
     }
 
-    pub fn set_game_settings(&self, id: &str, s: GameSettings) {
-        let _ = self.db.set_setting(&game_settings_key(id), &s);
+    pub fn set_game_settings(&self, id: &str, s: GameSettings) -> Result<()> {
+        self.db.set_setting(&game_settings_key(id), &s)?;
         if let Ok(games) = self.all_games() {
             self.sync_launch_settings(&games);
         }
         self.sync_now_playing(None); // the per-game "Show in tether" switch may have changed
+        Ok(())
     }
 
     /// "Epic overlay" for an Epic game. The first time it is switched on, Epic's overlay is downloaded first.
@@ -470,8 +521,7 @@ impl Backend {
         }
         let mut gs = self.get_game_settings(id);
         gs.eos_overlay = on;
-        self.set_game_settings(id, gs);
-        Ok(())
+        self.set_game_settings(id, gs)
     }
 
     // ------------------------------------------------------------------------------- art
@@ -562,7 +612,7 @@ impl Backend {
         {
             let mut gs = self.get_game_settings(id);
             gs.proton = Some(p);
-            self.set_game_settings(id, gs);
+            self.set_game_settings(id, gs)?;
         }
         self.dl()?.install_start(id, target_dir).await.map_err(|e| anyhow!(e.short()))
     }
@@ -615,7 +665,7 @@ impl Backend {
         self.games.as_ref().map(Games::list).unwrap_or_default()
     }
 
-    /// "Check for update": `"upToDate" | "available" | "queued" | "downloading"`.
+    /// "Check for update": `"upToDate" | "available" | "queued" | "downloading" | "paused" | "failed" | "epicLauncher"`.
     pub async fn check_update(&self, id: &str) -> Result<serde_json::Value> {
         let r = self.dl()?.check_update(id).await.map_err(|e| anyhow!(e.short()))?;
         Ok(serde_json::to_value(r)?)
@@ -695,9 +745,9 @@ impl Backend {
     fn library_changed(&self) {
         if let Ok(games) = self.all_games() {
             *self.names.write().unwrap() = games.iter().map(|g| (g.id.0.clone(), g.name.clone())).collect();
+            self.sync_launch_settings(&games); // first: the watcher knows hand-added games from these settings
             self.launcher.set_known_games(&games);
             self.tether.set_library(&games, &self.offered(&games));
-            self.sync_launch_settings(&games);
         }
         let _ = self.app.emit("games-changed", ());
     }
@@ -808,7 +858,9 @@ impl Backend {
     /// Clear `$XDG_CACHE_HOME/grapple` (profile pictures, tether icons, store pictures): all fetched again when
     /// needed. Returns the bytes freed.
     pub async fn cache_clear(&self) -> Result<u64> {
-        Ok(tauri::async_runtime::spawn_blocking(|| crate::system::clear_dir(&crate::system::cache_dir())).await??)
+        let freed = tauri::async_runtime::spawn_blocking(|| crate::system::clear_dir(&crate::system::cache_dir())).await?;
+        self.tether.pictures_cleared();
+        Ok(freed?)
     }
 
     /// Open one of grapple's folders (never a path from the page): `data`, `logs`, or a game's folder.
@@ -1053,6 +1105,27 @@ mod tests {
         assert_eq!(m.wrappers[&GameId("manual:m".into())], Wrappers { gamemode: false, mangohud: true });
         assert_eq!(m.wrappers[&GameId("epic:Sugar".into())], Wrappers { gamemode: false, mangohud: true });
         assert!(!m.close_steam_per_game.contains_key(&GameId("steam:1".into())));
+    }
+
+    #[test]
+    fn a_library_that_does_not_open_is_explained() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grapple.db");
+        let quiet = |_: &str, _: &str| panic!("nothing to say");
+        open_library(&path, quiet).unwrap().set_setting("x", &1).unwrap();
+        assert_eq!(open_library(&path, quiet).unwrap().setting::<i32>("x").unwrap(), Some(1));
+
+        std::fs::write(&path, "this is not a database, and it is longer than a header of one hundred bytes would be, by far, really").unwrap();
+        let mut told = String::new();
+        let db = open_library(&path, |title, text| told = format!("{title} {text}")).unwrap();
+        assert!(db.games().unwrap().is_empty());
+        assert!(told.contains(&dir.path().display().to_string()), "{told}");
+
+        drop(db);
+        let folder = dir.path().join("a folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(open_library(&folder, quiet).unwrap_err().to_string().contains("can't be opened"));
+        assert!(folder.is_dir());
     }
 
     #[test]

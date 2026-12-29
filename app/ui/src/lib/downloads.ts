@@ -139,7 +139,7 @@ export function since(t: number | undefined): string {
 }
 
 export const STATE_WORD: Record<DlItem['state'], string> = {
-  queued: 'Queued', starting: 'Starting', downloading: 'Downloading', verifying: 'Verifying', installing: 'Installing',
+  queued: 'Queued', starting: 'Starting', copying: 'Copying', downloading: 'Downloading', verifying: 'Verifying', installing: 'Installing',
   paused: 'Paused', done: 'Done', error: 'Error',
 }
 

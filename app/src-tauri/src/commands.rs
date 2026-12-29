@@ -95,9 +95,14 @@ pub async fn set_settings(app: AppHandle, state: St<'_>, settings: Settings) -> 
 /// "Reset settings" (Settings › Advanced): grapple's own settings back to the defaults, start at login off.
 /// Playtime, favourites, per-game choices and sign-ins stay.
 #[tauri::command]
-pub fn settings_reset(app: AppHandle, state: St<'_>) -> Res<Settings> {
-    autostart::set(false, true).map_err(err)?;
-    let s = state.backend.settings_reset().map_err(err)?;
+pub async fn settings_reset(app: AppHandle, state: St<'_>) -> Res<Settings> {
+    let backend = state.backend.clone();
+    let s = tauri::async_runtime::spawn_blocking(move || {
+        autostart::set(false, true).map_err(err)?;
+        backend.settings_reset().map_err(err)
+    })
+    .await
+    .map_err(err)??;
     crate::controllers::set_nav(&app, s.pad_nav);
     Ok(s)
 }
@@ -108,8 +113,9 @@ pub fn get_game_settings(state: St<'_>, id: String) -> GameSettings {
 }
 
 #[tauri::command]
-pub fn set_game_settings(state: St<'_>, id: String, settings: GameSettings) {
-    state.backend.set_game_settings(&id, settings);
+pub async fn set_game_settings(state: St<'_>, id: String, settings: GameSettings) -> Res<()> {
+    let backend = state.backend.clone();
+    tauri::async_runtime::spawn_blocking(move || backend.set_game_settings(&id, settings)).await.map_err(err)?.map_err(err)
 }
 
 /// The old "Install": now a thin alias of `install_start` into the game's default drive.
@@ -495,7 +501,7 @@ pub fn set_window_bg(window: WebviewWindow, state: St<'_>, r: u8, g: u8, b: u8) 
 
 #[tauri::command]
 pub fn quit_app(app: AppHandle) {
-    app.exit(0);
+    windows::quit(&app);
 }
 
 #[tauri::command]
@@ -506,7 +512,7 @@ pub fn show_main(app: AppHandle) {
 /// Errors from the page (window.onerror / unhandled rejections) land in the process log.
 #[tauri::command]
 pub fn ui_log(window: WebviewWindow, msg: String) {
-    eprintln!("[grapple ui:{}] {}", window.label(), msg.chars().take(2000).collect::<String>());
+    tracing::warn!("page {}: {}", window.label(), msg.chars().take(2000).collect::<String>());
 }
 
 // ------------------------------------------------------------------------------------------------ the store

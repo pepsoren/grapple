@@ -392,17 +392,23 @@ pub async fn open_checkout(app: &AppHandle, key: &str, store: &str) -> Result<()
         }
     };
     tracing::info!("store window: {} checkout ({:?})", nav.store, nav.url);
-    show_window(app, cfg, nav)
+    show_window(app, cfg, nav).await
 }
 
-#[cfg(target_os = "linux")]
-fn show_window(app: &AppHandle, cfg: Arc<Config>, nav: Nav) -> Result<(), String> {
-    app.run_on_main_thread(move || gtk_side::show(cfg, nav)).map_err(|e| e.to_string())
-}
-
-#[cfg(windows)]
-fn show_window(app: &AppHandle, cfg: Arc<Config>, nav: Nav) -> Result<(), String> {
-    win_side::show(app, cfg, nav)
+/// Returns once the window is there, or could not be made.
+async fn show_window(app: &AppHandle, cfg: Arc<Config>, nav: Nav) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    #[cfg(target_os = "linux")]
+    app.run_on_main_thread(move || {
+        let _ = tx.send(gtk_side::show(cfg, nav));
+    })
+    .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    win_side::show(app, cfg, nav, tx)?;
+    rx.await.unwrap_or_else(|_| Err("no answer".into())).map_err(|e| {
+        tracing::warn!("store window: {e}");
+        "The store window could not be opened".to_string()
+    })
 }
 
 /// Is `key` the StoreKey of a listing on `store` (so [`open_checkout`] can open it without asking the store service)?
@@ -432,7 +438,7 @@ pub async fn open_target(app: &AppHandle, store: &str, url: &str) -> Result<(), 
     let nav_url = if store == "epic" { epic_sign_in(&cfg, url.to_string()).await } else { NavUrl::Plain(url.to_string()) };
     let nav = Nav { url: nav_url, store: name, focus_steam_app: None };
     tracing::info!("store window: {name} page ({:?})", nav.url);
-    show_window(app, cfg, nav)
+    show_window(app, cfg, nav).await
 }
 
 /// The store window's site data (cookies, local storage): what "Sign out of store" clears. `None` when it was
@@ -463,14 +469,14 @@ pub async fn sign_out(app: &AppHandle) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
-/// Delete the store window's folder. WebView2's browser process lets go of its files a moment after the view closes,
-/// so on Windows a busy file is waited for (up to 5 s).
+/// Delete the store window's folder. The browser's own processes let go of their files a moment after the view closes
+/// (and may still write one), so it is tried again for up to 5 s.
 fn remove_site_data(dir: &std::path::Path) -> Result<(), String> {
     let mut tries = 0;
     loop {
         match std::fs::remove_dir_all(dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(_) if cfg!(windows) && tries < 50 => {
+            Err(_) if tries < 50 => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
@@ -589,28 +595,27 @@ mod gtk_side {
 
     thread_local! {
         static WINDOW: RefCell<Option<StoreWindow>> = const { RefCell::new(None) };
+        static POPUPS: RefCell<Vec<gtk::glib::WeakRef<gtk::Window>>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Close the store window if it is open (its web context goes with it).
+    /// Close the store window and its payment popups (their web context goes with them).
     #[cfg_attr(not(feature = "real"), allow(dead_code))]
     pub fn close() {
         let sw = WINDOW.with(|w| w.borrow_mut().take());
         if let Some(sw) = sw {
             sw.window.close();
         }
+        let popups = POPUPS.with(|p| p.take());
+        for w in popups.iter().filter_map(|w| w.upgrade()) {
+            w.close();
+        }
     }
 
-    pub fn show(cfg: Arc<Config>, nav: Nav) {
+    pub fn show(cfg: Arc<Config>, nav: Nav) -> Result<(), String> {
         WINDOW.with(|w| {
             let mut slot = w.borrow_mut();
             if slot.is_none() {
-                match create(cfg) {
-                    Ok(sw) => *slot = Some(sw),
-                    Err(e) => {
-                        tracing::warn!("store window: {e}");
-                        return;
-                    }
-                }
+                *slot = Some(create(cfg)?);
             }
             let sw = slot.as_ref().unwrap();
             sw.shared.store.set(nav.store);
@@ -621,7 +626,8 @@ mod gtk_side {
             sw.view.load_uri(nav.url.expose());
             drop(nav);
             sw.window.present();
-        });
+            Ok(())
+        })
     }
 
     #[cfg(feature = "store-probe")]
@@ -890,6 +896,11 @@ mod gtk_side {
     fn popup(parent: &WebView, sh: &Rc<Shared>) -> WebView {
         let view = WebView::builder().related_view(parent).settings(&sh.settings).build();
         let window = toplevel(&view, 600, 760);
+        POPUPS.with(|p| {
+            let mut p = p.borrow_mut();
+            p.retain(|w| w.upgrade().is_some());
+            p.push(gtk::glib::ObjectExt::downgrade(&window));
+        });
         wire(&view, &window, sh, true);
         let w = window.clone();
         view.connect_ready_to_show(move |_| {

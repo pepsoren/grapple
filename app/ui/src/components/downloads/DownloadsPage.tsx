@@ -27,7 +27,7 @@ function Now({ item }: { item: DlItem }) {
           {item.canCancel && <button className="dl-btn dl-ghost dl-icon" title="Cancel" onClick={() => void cancelItem(item.game)}><CloseIcon size={18} /></button>}
         </div>
         <div className="dl-stats">
-          <span><b>{ofTotal(item.bytesDone, item.bytesTotal)}</b>downloaded</span>
+          <span><b>{ofTotal(item.bytesDone, item.bytesTotal)}</b>{item.state === 'copying' ? 'copied' : 'downloaded'}</span>
           <span><b>{speed(item.bytesPerSec)}</b>speed</span>
           <span><b>{left(item.secondsLeft)}</b>left</span>
           <span><b>{item.targetDir}</b>drive</span>
@@ -43,7 +43,7 @@ function Row({ item, update, bridge, drag }: {
   item: DlItem; update?: boolean; bridge: boolean
   drag: { id: string | null; start: (id: string) => void; over: (id: string) => void; end: () => void }
 }) {
-  const word = item.state === 'error' ? <span className="err">{item.error}</span> : item.state !== 'queued' ? STATE_WORD[item.state] : null
+  const word = item.state === 'error' ? <span className="err">{item.error}</span> : item.state !== 'queued' ? STATE_WORD[item.state] : item.note
   const sizeText = item.state === 'downloading' ? ofTotal(item.bytesDone, item.bytesTotal) : size(item.bytesTotal)
   // Steam rows can only be started with the bridge (Steam's own order otherwise).
   const canStart = item.store !== 'steam' || bridge
@@ -130,6 +130,7 @@ export default function DownloadsPage() {
           <div className="r"><button className="dl-btn dl-ghost dl-sm" onClick={() => void pauseAll(!snap?.pausedAll)}>{snap?.pausedAll ? 'Resume all' : 'Pause all'}</button></div>
         )}
       </div>
+      {snap?.notice && <div className="dl-empty">{snap.notice}</div>}
       {nothing && <div className="dl-empty">Nothing downloading</div>}
       {snap?.active && <Now item={snap.active} />}
       {queued.length > 0 && (

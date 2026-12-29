@@ -17,6 +17,9 @@ const UPDATE_WORD = {
   available: 'has an update',
   queued: 'is queued to update',
   downloading: 'is updating',
+  paused: 'has a paused update',
+  failed: "couldn't update",
+  epicLauncher: 'is updated by the Epic Games Launcher',
 } as const
 
 async function checkUpdate(g: Game) {

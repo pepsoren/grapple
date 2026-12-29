@@ -4,7 +4,7 @@
 //! Everything here is pure (no Tauri, no disk except `exists` checks in `to_game`), so it is unit tested.
 
 use grapple_core::{Art, Db, Game, GameId, Store, sort_name};
-use grapple_launch::heroic::shlex_split;
+use grapple_launch::heroic::{shlex_split, split_windows_args};
 use grapple_launch::manual::{ManualEntry, ManualKind};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -114,7 +114,8 @@ pub fn build(new: &NewManual, id: String, now: i64) -> Result<ManualGame, String
     entry.kind = eff; // store what was decided, so a later rename of the file cannot change how it starts
     let args = new.args.trim();
     if !args.is_empty() {
-        entry.args = shlex_split(args);
+        // In a Windows program's arguments a backslash is part of a path.
+        entry.args = if eff == ManualKind::Windows || cfg!(windows) { split_windows_args(args) } else { shlex_split(args) };
     }
     Ok(ManualGame { id, name: name.to_string(), entry, added_at: now })
 }
@@ -194,17 +195,23 @@ pub struct ManualList {
     unreadable: Vec<serde_json::Value>,
     /// The raw text when the setting was not a JSON array at all; backed up before a save overwrites it.
     broken: Option<String>,
+    /// The database did not give the list at all: what is in it is not known, so it must not be written over.
+    unknown: bool,
 }
 
 const BROKEN_KEY: &str = "manual.games.broken";
 
 pub fn load_list(db: &Db) -> ManualList {
-    let raw = match db.setting_raw(SETTING_KEY) {
+    parse_list(db.setting_raw(SETTING_KEY))
+}
+
+fn parse_list(stored: Result<Option<String>, grapple_core::db::Error>) -> ManualList {
+    let raw = match stored {
         Ok(Some(raw)) => raw,
         Ok(None) => return ManualList::default(),
         Err(e) => {
             tracing::warn!("manual games: cannot read the setting: {e}");
-            return ManualList::default();
+            return ManualList { unknown: true, ..ManualList::default() };
         }
     };
     let items = match serde_json::from_str::<serde_json::Value>(&raw) {
@@ -233,8 +240,12 @@ pub fn load_list(db: &Db) -> ManualList {
 }
 
 /// Write the games, then the entries that could not be read, unchanged. A corrupt setting is copied to
-/// `manual.games.broken` (or `.broken.<unix secs>` if that is taken) first.
-pub fn save_list(db: &Db, list: &ManualList) -> Result<(), grapple_core::db::Error> {
+/// `manual.games.broken` (or `.broken.<unix secs>` if that is taken) first. A list that could not be read is not
+/// saved: that would throw away every game in it.
+pub fn save_list(db: &Db, list: &ManualList) -> anyhow::Result<()> {
+    if list.unknown {
+        anyhow::bail!("grapple can't read the games you added right now, so nothing was changed. Try again in a moment.");
+    }
     if let Some(raw) = &list.broken {
         let mut key = BROKEN_KEY.to_string();
         if db.setting_raw(&key)?.is_some() {
@@ -249,7 +260,7 @@ pub fn save_list(db: &Db, list: &ManualList) -> Result<(), grapple_core::db::Err
         all.push(serde_json::to_value(g)?);
     }
     all.extend(list.unreadable.iter().cloned());
-    db.set_setting(SETTING_KEY, &all)
+    Ok(db.set_setting(SETTING_KEY, &all)?)
 }
 
 /// The games that could be read (read-only call sites).
@@ -299,6 +310,25 @@ mod tests {
         assert!(build(&new(&"n".repeat(200), "/g/x", "", ""), "manual:1".into(), 0).is_err());
         // an explicit kind wins over the file name
         assert_eq!(build(&new("x", "/g/x.exe", "native", ""), "manual:1".into(), 0).unwrap().entry.kind, ManualKind::Native);
+    }
+
+    #[test]
+    fn windows_programs_keep_the_backslashes_in_their_arguments() {
+        let g = build(&new("Hades", "/g/Hades.exe", "", r#"-config C:\Games\x.ini "D:\My Saves\""#), "manual:1".into(), 0).unwrap();
+        assert_eq!(g.entry.args[..2], ["-config", r"C:\Games\x.ini"]);
+        #[cfg(not(windows))]
+        assert_eq!(build(&new("x", "/g/x", "native", r"a\ b c"), "manual:1".into(), 0).unwrap().entry.args, ["a b", "c"]);
+    }
+
+    #[test]
+    fn a_list_that_could_not_be_read_is_never_saved() {
+        let db = Db::open_in_memory().unwrap();
+        let (good, _) = two_good_one_bad(&db);
+        let mut list = parse_list(Err(grapple_core::db::Error::ReadOnly));
+        assert!(list.games.is_empty());
+        add(&mut list.games, build(&new("C", "/g/c", "native", ""), "manual:c".into(), 9).unwrap());
+        assert!(save_list(&db, &list).is_err());
+        assert_eq!(load(&db), good, "the games are still there");
     }
 
     #[test]

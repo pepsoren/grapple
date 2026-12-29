@@ -90,11 +90,41 @@ fn write_entry(path: &Path, enabled: bool, hidden: bool, exe: impl FnOnce() -> s
     std::fs::write(path, entry_body(&exe()?, hidden))
 }
 
-/// The program to start at login: the installed one (`~/.local/bin/grapple`, from `scripts/install-linux.sh`) when
+/// grapple as an AppImage was moved or replaced by a new file: point the login entry at the one that runs now. (Older
+/// versions wrote the AppImage's temporary folder there, which is gone after every exit.)
+#[cfg(target_os = "linux")]
+pub fn repair() {
+    if let Some(exe) = appimage()
+        && let Err(e) = repair_entry(&entry_path(), &exe)
+    {
+        tracing::warn!("start at login: {e}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn repair_entry(path: &Path, exe: &Path) -> std::io::Result<()> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Ok(()) };
+    let program = text.lines().find_map(|l| l.strip_prefix("Exec=\"")?.split('"').next());
+    if program.is_some_and(|p| Path::new(p).is_file()) {
+        return Ok(());
+    }
+    std::fs::write(path, entry_body(exe, entry_hidden(path)))
+}
+
+/// The AppImage this grapple runs from. Its own program sits in a folder that only exists while it runs.
+#[cfg(not(windows))]
+fn appimage() -> Option<PathBuf> {
+    std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file())
+}
+
+/// The program to start at login: the AppImage when grapple runs from one, else the installed one (`~/.local/bin/grapple`, from `scripts/install-linux.sh`) when
 /// it exists, else this process's own file. Linux names a replaced running file `<path> (deleted)`; that suffix
 /// is dropped so a rebuild while grapple runs never leaves a broken entry.
 #[cfg(not(windows))]
 fn program() -> std::io::Result<PathBuf> {
+    if let Some(p) = appimage() {
+        return Ok(p);
+    }
     let installed = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin/grapple"));
     if let Some(p) = installed.filter(|p| p.is_file()) {
         return Ok(p);
@@ -164,6 +194,21 @@ mod tests {
         // Removing an entry that is not there is fine; no entry reads as the default (hidden).
         write_entry(&path, false, true, exe).unwrap();
         assert!(entry_hidden(&path));
+
+        // An entry whose program is gone is pointed at the running AppImage; one that works, and none, stay.
+        #[cfg(target_os = "linux")]
+        {
+            let app = dir.join("grapple.AppImage");
+            repair_entry(&path, &app).unwrap();
+            assert!(!path.exists());
+            write_entry(&path, true, false, || Ok("/tmp/.mount_gone/usr/bin/grapple".into())).unwrap();
+            repair_entry(&path, &app).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(text.contains(&format!("Exec=\"{}\"\n", app.display())), "{text}");
+            std::fs::write(&app, "").unwrap();
+            repair_entry(&path, Path::new("/other")).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -222,8 +222,7 @@ mod real {
         format!("{sym} {major:.2}")
     }
 
-    /// A desktop notification through `notify-send`, started with the session environment (not Grapple's own).
-    /// Used for sales and for "<Game> is ready" (downloads).
+    /// A desktop notification. Used for sales and for "<Game> is ready" (downloads).
     /// While a game runs with "Nothing while I'm playing" on, it waits ([`crate::quiet`]).
     pub fn notify_desktop(title: String, body: String) {
         let now = crate::quiet::gate().submit(title, body);
@@ -237,33 +236,7 @@ mod real {
         if std::env::var_os("GRAPPLE_NO_NOTIFY").is_some() {
             return;
         }
-        #[cfg(not(target_os = "windows"))]
-        std::thread::spawn(move || {
-            let r = std::process::Command::new("notify-send")
-                .args(["-a", "grapple", "-u", "normal", "--"])
-                .arg(title)
-                .arg(body)
-                .env_clear()
-                .envs(grapple_launch::env::for_child())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            if let Err(e) = r {
-                tracing::debug!("notify-send: {e}");
-            }
-        });
-        // A Windows toast. The installer's Start menu shortcut carries grapple's app id (the bundle identifier); a
-        // build that was not installed shows its toasts as PowerShell's, as tauri-plugin-notification does.
-        // untested on Windows: the toast's app id must match the shortcut's (Tauri's NSIS installer sets it).
-        #[cfg(target_os = "windows")]
-        std::thread::spawn(move || {
-            use tauri_winrt_notification::Toast;
-            let app_id = if cfg!(debug_assertions) { Toast::POWERSHELL_APP_ID } else { "dev.grapple.app" };
-            if let Err(e) = Toast::new(app_id).title(&title).text1(&body).show() {
-                tracing::debug!("toast: {e}");
-            }
-        });
+        crate::notify::send(title, body);
     }
 
     fn notify(alert: &SaleAlert) {
@@ -327,6 +300,10 @@ mod real {
             StoreEvent::Sale(a) => {
                 notify(&a);
                 let _ = emit_app.emit("store-sale", &a);
+            }
+            StoreEvent::MoreSales(n) => {
+                let title = if n == 1 { "And 1 more game is on sale".to_string() } else { format!("And {n} more games are on sale") };
+                notify_desktop(title, "From your wishlist".into());
             }
         });
         let handle = tauri::async_runtime::handle().inner().clone();
