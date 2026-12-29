@@ -395,6 +395,17 @@ mod tests {
     }
 
     #[test]
+    fn a_grapple_game_owns_only_its_own_folder() {
+        let o = owners(&[game(Store::Grapple, "desiri", Some("D:\\Games\\Desiri"))], &HashMap::new(), "C:\\Windows");
+        let tagged = |exe: &str| owner_of(exe, &o, None).map(|g| g.0);
+        assert_eq!(tagged("D:\\Games\\Desiri\\builds\\0.1.7\\Desiri.exe").as_deref(), Some("grapple:desiri"));
+        // The same program played from another folder is not grapple's to stop.
+        for copy in ["D:\\Games\\Desiri-playtest\\Desiri.exe", "D:\\Games\\Desiri.exe", "C:\\Users\\sam\\Downloads\\Desiri\\Desiri.exe"] {
+            assert_eq!(tagged(copy), None, "{copy}");
+        }
+    }
+
+    #[test]
     fn steam_running_app_picks_between_apps_sharing_a_folder() {
         let dir = "C:\\Steam\\steamapps\\common\\Game";
         let o = owners(&[game(Store::Steam, "200", Some(dir)), game(Store::Steam, "100", Some(dir))], &HashMap::new(), "C:\\Windows");

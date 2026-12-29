@@ -828,3 +828,85 @@ async fn a_grapple_game_that_is_not_whole_does_not_start() {
     std::fs::remove_file(g.install_dir.as_ref().unwrap().join("builds/0.1.7/Desiri.x86_64")).unwrap();
     assert!(matches!(s.plan(&g), Err(LaunchError::Missing { .. })));
 }
+
+/// Runs on by itself, without a child process, under the game's name (`env` would leave it as `bash`).
+const RUNS_ON: &str = "#!/usr/bin/env bash\nprintf Desiri.x86_64 > /proc/$$/comm\nexec 3<> <(:)\nread -r -t 60 -u 3\n";
+
+/// A program someone started without grapple. Ended when the test is over, also when it fails.
+struct ByHand(std::process::Child);
+
+impl ByHand {
+    fn start(program: &Path) -> Self {
+        let mut c = std::process::Command::new(program);
+        // As from a terminal, also when the tests themselves run inside a grapple game's environment.
+        c.env_remove("GRAPPLE_GAME").current_dir(program.parent().unwrap());
+        ByHand(c.spawn().unwrap())
+    }
+    fn alive(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_none()
+    }
+    fn comm(&self) -> String {
+        std::fs::read_to_string(format!("/proc/{}/comm", self.0.id())).unwrap().trim().to_string()
+    }
+}
+
+impl Drop for ByHand {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The same game played from another folder is not grapple's: it does not count as running, and stopping grapple's
+/// own copy leaves it alone. The same goes for grapple's own program started by hand.
+#[tokio::test]
+async fn stop_never_reaches_a_copy_grapple_did_not_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut g = grapple_game(tmp.path(), RUNS_ON);
+    // An id of its own: games are found by it, and tests run side by side.
+    g.id = GameId::new(Store::Grapple, "copies");
+    let root = g.install_dir.clone().unwrap();
+    let json = std::fs::read_to_string(root.join("current.json")).unwrap().replace("\"desiri\"", "\"copies\"");
+    std::fs::write(root.join("current.json"), json).unwrap();
+    let own = root.join("builds/0.1.7/Desiri.x86_64");
+    let folder = tmp.path().join("playtest/Desiri.x86_64");
+    std::fs::create_dir_all(folder.parent().unwrap()).unwrap();
+    std::fs::copy(&own, &folder).unwrap();
+
+    let sink = Arc::new(MemorySink::new());
+    let l = Launcher::with_sink(sink.clone(), base_settings(tmp.path()));
+    l.set_known_games(std::slice::from_ref(&g));
+    let (watch, mut seen) = mpsc::channel(64);
+    l.spawn_watcher(watch);
+
+    // One before grapple's own starts, one from grapple's folder, one after.
+    let mut others = vec![ByHand::start(&folder), ByHand::start(&own)];
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(l.running().is_empty(), "not grapple's: {:?}", l.running());
+    assert!(matches!(l.stop(&g.id).await, Err(LaunchError::NotRunning(_))));
+
+    let (ev, mut rx) = mpsc::channel(64);
+    l.launch(&g, ev).await.unwrap();
+    others.push(ByHand::start(&folder));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(others.iter_mut().all(|o| o.alive()));
+    assert!(others.iter().all(|o| o.comm() == "Desiri.x86_64"), "the same program name as grapple's own");
+
+    l.stop(&g.id).await.unwrap();
+    next_matching(&mut rx, 10, |e| matches!(e, LaunchEvent::Exited { .. })).await;
+    assert!(l.running().is_empty());
+    assert!(matches!(l.stop(&g.id).await, Err(LaunchError::NotRunning(_))));
+
+    // After a crash of grapple: the session it left open is closed, not continued with someone else's copy.
+    let left = sink.insert_open(&g.id, 1_000, SessionSource::Grapple, Some(1_500));
+    let again = Launcher::with_sink(sink.clone(), base_settings(tmp.path()));
+    let (ev, _rx) = mpsc::channel(8);
+    again.recover(&ev).await.unwrap();
+    assert!(again.running().is_empty());
+    assert_eq!(sink.all().iter().find(|s| s.id == left).unwrap().ended_at, Some(1_500));
+    assert!(matches!(again.stop(&g.id).await, Err(LaunchError::NotRunning(_))));
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(others.iter_mut().all(|o| o.alive()), "a copy grapple did not start was stopped");
+    assert!(seen.try_recv().is_err(), "nothing was detected");
+}
