@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 const ME_KEY: &str = "tether.me";
@@ -311,6 +311,7 @@ pub struct TetherService {
     avatars: Arc<AvatarCache>,
     db: Db,
     icon_dir: PathBuf,
+    changed: Arc<watch::Sender<()>>,
 }
 
 impl TetherService {
@@ -323,9 +324,15 @@ impl TetherService {
         let (db, icon_dir) = (deps.db.clone(), deps.icon_dir.clone());
         let mut actor = Actor::new(deps, tx.clone(), snap.clone(), avatars.clone());
         actor.inv_snap = invites.clone();
+        let changed = actor.changed.clone();
         // The tauri runtime in the app, the test runtime in tests: both are tokio.
         tokio::spawn(actor.run(rx));
-        TetherService { tx, snap, invites, avatars, db, icon_dir }
+        TetherService { tx, snap, invites, avatars, db, icon_dir, changed }
+    }
+
+    /// Told after every new [`TetherService::snapshot`] and [`TetherService::invites_snapshot`].
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
     }
 
     /// The cached picture of someone in the current snapshot (for `grapple://avatar/<id>`).
@@ -449,22 +456,39 @@ impl TetherService {
         InviteGame::new(&crate::invites::wire_id(game_id), name, image.as_deref())
     }
 
-    /// The player picked a friend in one of grapple's own games: one invite, with what the friend's game needs to
-    /// join. The error is a word the game shows in its own language.
-    pub async fn invite_from_game(&self, game: &grapple_core::Game, friend: &str, join: &InviteJoin) -> Result<(), &'static str> {
-        let word = |e: Error| match e {
+    /// The error as a word for one of grapple's own games, which shows it in its own language.
+    fn word(&self, e: Error) -> &'static str {
+        match e {
             Error::NotSignedIn | Error::SignedOut => "signed_out",
             Error::NeedsConsent => {
                 let _ = self.tx.send(Cmd::NeedsConsent);
                 "not_allowed"
             }
             Error::CannotInvite | Error::UnknownUser => "cannot_invite",
+            Error::UnknownInvite | Error::InviteClosed | Error::NotAllowed => "gone",
             Error::RateLimited { .. } => "too_many",
             e => {
-                tracing::info!("tether: an invite from {} was not sent: {e}", game.name);
+                tracing::info!("tether: asked by a game: {e}");
                 "failed"
             }
-        };
+        }
+    }
+
+    /// The player's answer, inside a game, to an invite to that game. Yes: the `join` payload, if one came with it.
+    pub async fn answer_from_game(&self, id: &str, yes: bool) -> Result<Option<InviteJoin>, &'static str> {
+        if yes {
+            return self.accept(id).await.map(|(_, join)| join).map_err(|e| self.word(e));
+        }
+        let t = self.client().await.map_err(|_| "signed_out")?;
+        let invite = t.api().decline_invite(id).await.map_err(|e| self.word(e))?;
+        let _ = self.tx.send(Cmd::Upsert(invite));
+        Ok(None)
+    }
+
+    /// The player picked a friend in one of grapple's own games: one invite, with what the friend's game needs to
+    /// join. The error is a word the game shows in its own language.
+    pub async fn invite_from_game(&self, game: &grapple_core::Game, friend: &str, join: &InviteJoin) -> Result<(), &'static str> {
+        let word = |e| self.word(e);
         let t = self.client().await.map_err(|_| "signed_out")?;
         let g = self.invite_game(&t, &game.id.0, &game.name, crate::nowplaying::art_source(game)).await.map_err(word)?;
         let sent = t.api().send_invite(friend, &g, Some(grapple_tether::INVITE_EXPIRES_DEFAULT_SECS), Some(join)).await.map_err(word)?;
@@ -503,11 +527,16 @@ impl TetherService {
     /// Play on an invite in grapple (its list, or the deep link's invite): accept it with the app token (tether
     /// tells nobody else; grapple acts itself). Returns the game and the `join` payload, if one came with it.
     pub async fn accept_invite(&self, id: &str) -> Result<(InviteGame, Option<InviteJoin>), String> {
-        let t = self.client().await?;
+        self.client().await?;
+        self.accept(id).await.map_err(|e| self.invite_error(e))
+    }
+
+    async fn accept(&self, id: &str) -> grapple_tether::Result<(InviteGame, Option<InviteJoin>)> {
+        let t = self.client().await.map_err(|_| Error::NotSignedIn)?;
         let (r, rx) = oneshot::channel();
         let _ = self.tx.send(Cmd::TakeJoin(id.to_string(), r));
         let mut join = rx.await.ok().flatten();
-        let accepted = t.api().accept_invite(id).await.map_err(|e| self.invite_error(e))?;
+        let accepted = t.api().accept_invite(id).await?;
         if join.is_none() && accepted.invite.joinable {
             join = t.api().invite(id).await.ok().and_then(|(_, j)| j);
         }
@@ -581,6 +610,8 @@ struct Actor {
     open: Option<OpenState>,
     /// Wakes the actor when the next open invite runs out.
     invites_tick: Option<JoinHandle<()>>,
+    /// See [`TetherService::changes`].
+    changed: Arc<watch::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -628,6 +659,7 @@ impl Actor {
             lib_games: Vec::new(),
             open: None,
             invites_tick: None,
+            changed: Arc::new(watch::channel(()).0),
         };
         a.publish(|s| s.instance_url = a_origin(&a.config));
         a
@@ -713,6 +745,7 @@ impl Actor {
             s.clone()
         };
         (self.deps.emit)(&snap);
+        self.changed.send_replace(());
     }
 
     fn refresh_friends(&mut self) {
@@ -1089,6 +1122,7 @@ impl Actor {
         let snap = InvitesSnapshot { status: self.invites_status, invites, open };
         *self.inv_snap.write().unwrap() = snap.clone();
         (self.deps.emit_invites)(&snap);
+        self.changed.send_replace(());
         // Wake up when the next open invite runs out, so it shows as expired without waiting for tether.
         if let Some(t) = self.invites_tick.take() {
             t.abort();
@@ -1307,6 +1341,7 @@ pub fn invite_dto(i: &GameInvite, me: &str, now: i64, person: &dyn Fn(&str) -> P
         answered_at: i.answered_ms(),
         play: (!outgoing).then(|| action.kind()),
         library_game: action.library_game().map(String::from),
+        joinable: i.joinable,
     }
 }
 

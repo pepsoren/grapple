@@ -37,7 +37,7 @@ function make(friend: string, outgoing: boolean, game: GameId, name: string, age
   const at = Date.now() - ageMin * 60_000
   return {
     id: `15751623975119${String(++next).padStart(5, '0')}`, outgoing, friend: person(friend), game: { id: game, name }, state: 'sent', created_at: at, expires_at: at + 15 * 60_000,
-    answered_at: null, play: outgoing ? null : a.kind, library_game: a.kind === 'launch' || a.kind === 'install' ? a.game : null,
+    answered_at: null, play: outgoing ? null : a.kind, library_game: a.kind === 'launch' || a.kind === 'install' ? a.game : null, joinable: false,
   }
 }
 

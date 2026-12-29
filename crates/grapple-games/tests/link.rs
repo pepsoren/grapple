@@ -15,7 +15,7 @@ fn limits() -> Limits {
 
 fn welcome() -> ToGame {
     let me = Person { id: "42".into(), name: "Sam".into(), avatar: None };
-    ToGame::Welcome { v: VERSION, me: Some(me), lang: "en".into(), join: Some("abc-1".into()) }
+    ToGame::Welcome { v: VERSION, me: Some(me), lang: "en".into(), join: Some("abc-1".into()), can: vec![Can::Presence, Can::Invites] }
 }
 
 /// What the game's side does: connect, say things, read lines.
@@ -55,7 +55,7 @@ async fn a_whole_conversation() {
     assert!(l.env()[ADDRESS_VAR].starts_with("127.0.0.1:"));
     assert_eq!(l.env()[KEY_VAR].len(), 43);
     let mut g = Game::hello(&l).await;
-    assert_eq!(g.hears().await.unwrap(), json!({"t": "welcome", "v": 1, "me": {"id": "42", "name": "Sam", "avatar": null}, "lang": "en", "join": "abc-1"}));
+    assert_eq!(g.hears().await.unwrap(), json!({"t": "welcome", "v": 1, "me": {"id": "42", "name": "Sam", "avatar": null}, "lang": "en", "join": "abc-1", "can": ["presence", "invites"]}));
     assert_eq!(next(&mut l).await, Some(FromGame::Connected { build: "0.1.7".into() }));
 
     g.say(json!({"t": "ready"})).await;
@@ -73,15 +73,31 @@ async fn a_whole_conversation() {
     assert_eq!(next(&mut l).await, Some(FromGame::Pass { server: "home".into() }));
     assert_eq!(next(&mut l).await, Some(FromGame::Update));
 
-    let mia = Friend { person: Person { id: "77".into(), name: "Mia".into(), avatar: Some("/a/mia.png".into()) }, playing: true };
+    let mia = Friend { person: Person { id: "77".into(), name: "Mia".into(), avatar: Some("/a/mia.png".into()) }, playing: true, online: true, doing: "Ours".into() };
     assert!(l.sender.send(ToGame::Friends { list: vec![mia] }).await);
     assert!(l.sender.send(ToGame::Join { code: "zz".into() }).await);
     assert!(l.sender.send(ToGame::Invited { to: "77".into(), ok: true, error: None }).await);
     assert!(l.sender.send(ToGame::Pass { id: Some("p".into()), secret: Some("s".into()), expires: Some(9), error: None }).await);
-    assert_eq!(g.hears().await.unwrap(), json!({"t": "friends", "list": [{"id": "77", "name": "Mia", "avatar": "/a/mia.png", "playing": true}]}));
+    assert_eq!(g.hears().await.unwrap(), json!({"t": "friends", "list": [{"id": "77", "name": "Mia", "avatar": "/a/mia.png", "playing": true, "online": true, "doing": "Ours"}]}));
     assert_eq!(g.hears().await.unwrap(), json!({"t": "join", "code": "zz"}));
     assert_eq!(g.hears().await.unwrap(), json!({"t": "invited", "to": "77", "ok": true}));
     assert_eq!(g.hears().await.unwrap(), json!({"t": "pass", "id": "p", "secret": "s", "expires": 9}));
+
+    // What waits for the player, and their answer.
+    g.say(json!({"t": "answer", "id": "9", "yes": true})).await;
+    g.say(json!({"t": "add", "name": "mia\n"})).await;
+    assert_eq!(next(&mut l).await, Some(FromGame::Answer { id: "9".into(), yes: true }));
+    assert_eq!(next(&mut l).await, Some(FromGame::Add { name: "mia".into() }));
+    let from = Person { id: "77".into(), name: "Mia".into(), avatar: None };
+    assert!(l.sender.send(ToGame::Invites { list: vec![Waiting { id: "9".into(), kind: WaitingKind::Game, from, expires: 1_800_000_000, joinable: true }] }).await);
+    assert!(l.sender.send(ToGame::Answered { id: "9".into(), ok: true, error: None }).await);
+    assert!(l.sender.send(ToGame::Added { ok: false, error: Some("unavailable".into()) }).await);
+    assert!(l.sender.send(ToGame::Me { me: None, can: vec![] }).await);
+    let who = json!({"id": "77", "name": "Mia", "avatar": null});
+    assert_eq!(g.hears().await.unwrap(), json!({"t": "invites", "list": [{"id": "9", "kind": "game", "from": who, "expires": 1_800_000_000, "joinable": true}]}));
+    assert_eq!(g.hears().await.unwrap(), json!({"t": "answered", "id": "9", "ok": true}));
+    assert_eq!(g.hears().await.unwrap(), json!({"t": "added", "ok": false, "error": "unavailable"}));
+    assert_eq!(g.hears().await.unwrap(), json!({"t": "me", "me": null, "can": []}));
 
     drop(g);
     assert_eq!(next(&mut l).await, None);
@@ -131,6 +147,8 @@ async fn bad_requests_get_an_answer_and_a_long_line_ends_it() {
     assert_eq!(g.hears().await.unwrap(), json!({"t": "invited", "to": "77", "ok": false, "error": "invalid"}));
     g.say(json!({"t": "pass", "server": "a b"})).await;
     assert_eq!(g.hears().await.unwrap(), json!({"t": "pass", "error": "invalid"}));
+    g.say(json!({"t": "answer", "id": "", "yes": true})).await;
+    assert_eq!(g.hears().await.unwrap(), json!({"t": "answered", "id": "", "ok": false, "error": "invalid"}));
     g.raw(&vec![b'x'; MAX_LINE + 10]).await;
     assert_eq!(next(&mut l).await, None);
 }

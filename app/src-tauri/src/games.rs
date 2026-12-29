@@ -9,11 +9,11 @@
 #[path = "../../../crates/grapple-tether/tests/common/mod.rs"]
 mod fake_tether;
 
-use crate::invites::{LibGame, PlayAction};
+use crate::invites::{LibGame, PlayAction, wire_id};
 use crate::tether_svc::{FriendDto, TetherService};
 use grapple_core::{Art, Db, Game, GameId, LaunchEvent, Store, sort_name};
 use grapple_download::{BeforeStart, Downloads};
-use grapple_games::link::{Friend, FromGame, Limits, Link, Person, Sender, ToGame, VERSION, join_code};
+use grapple_games::link::{Can, Friend, FromGame, Limits, Link, Person, Sender, ToGame, VERSION, Waiting, WaitingKind, join_code, label};
 use grapple_launch::Launcher;
 use grapple_launch::grapple_game::LinkOpener;
 use grapple_tether::InviteJoin;
@@ -29,8 +29,12 @@ const STEP_UPDATE: &str = "Checking for updates";
 const JOIN_FOR: Duration = Duration::from_secs(grapple_tether::INVITE_EXPIRES_DEFAULT_SECS as u64);
 /// A game that says "I am too old" again and again gets one look at the list per this long.
 const UPDATE_ASKS: Duration = Duration::from_secs(60);
-/// Invites a game may have on their way at once.
+/// Invites and answers a game may have on their way at once.
 const INVITES_AT_ONCE: usize = 4;
+/// The friends list goes to a game again when it changed, at most this often.
+const FRIENDS_EVERY: Duration = Duration::from_secs(2);
+/// The longest friends list a game gets (a line has a limit), those online first.
+const FRIENDS_MAX: usize = 400;
 
 /// What a running game told grapple (`game-link`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -55,6 +59,16 @@ pub struct OwnGameDto {
     pub build: Option<String>,
     pub size_bytes: Option<u64>,
     pub link: Option<LinkState>,
+}
+
+/// What a game was last told about tether; it hears again only what changed.
+struct Told {
+    me: Option<Person>,
+    can: Vec<Can>,
+    /// `None`: it has not asked for them.
+    friends: Option<Vec<Friend>>,
+    friends_at: Instant,
+    invites: Vec<Waiting>,
 }
 
 struct Live {
@@ -296,13 +310,95 @@ impl Games {
         Person { id: id.into(), name: name.into(), avatar: self.inner.tether.avatar(id).map(|f| f.path.to_string_lossy().into_owned()) }
     }
 
+    /// Who is signed in, and what a game can use of tether now.
+    fn me(&self) -> (Option<Person>, Vec<Can>) {
+        let snap = self.inner.tether.snapshot();
+        let Some(me) = snap.me.filter(|_| snap.signed_in) else { return (None, Vec::new()) };
+        let mut can = vec![Can::Presence];
+        // "off" is a connection still being made.
+        if !matches!(self.inner.tether.invites_snapshot().status, "unsupported" | "needs_consent") {
+            can.push(Can::Invites);
+        }
+        (Some(self.person(&me.id, &me.name)), can)
+    }
+
+    fn friends(&self, id: &str) -> Vec<Friend> {
+        let name = self.name(id);
+        let mut all = self.inner.tether.snapshot().friends;
+        if all.len() > FRIENDS_MAX {
+            all.sort_by_key(|f| !f.online);
+            all.truncate(FRIENDS_MAX);
+        }
+        all.iter()
+            .map(|f| Friend {
+                person: self.person(&f.id, &f.name),
+                playing: plays(f, id, &name),
+                online: f.online,
+                doing: f.playing.as_ref().map(|p| label(&p.name)).unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// Open invites to this game.
+    fn waiting(&self, id: &str) -> Vec<Waiting> {
+        let wire = wire_id(id);
+        let all = self.inner.tether.invites_snapshot().invites;
+        all.into_iter()
+            .filter(|i| !i.outgoing && i.game.id == wire && matches!(i.state.as_str(), "sent" | "seen"))
+            .map(|i| Waiting { from: self.person(&i.friend.id, &i.friend.name), id: i.id, kind: WaitingKind::Game, expires: i.expires_at / 1000, joinable: i.joinable })
+            .collect()
+    }
+
+    /// Tell the game what changed in tether. True: the friends changed too, but were sent a moment ago.
+    async fn tell_news(&self, id: &str, game: &Sender, told: &mut Told) -> bool {
+        let (me, can) = self.me();
+        if (&me, &can) != (&told.me, &told.can) {
+            game.send(ToGame::Me { me: me.clone(), can: can.clone() }).await;
+            (told.me, told.can) = (me, can);
+        }
+        let list = self.waiting(id);
+        if list != told.invites {
+            game.send(ToGame::Invites { list: list.clone() }).await;
+            told.invites = list;
+        }
+        let Some(before) = &told.friends else { return false };
+        let list = self.friends(id);
+        if list == *before {
+            return false;
+        }
+        if told.friends_at.elapsed() < FRIENDS_EVERY {
+            return true;
+        }
+        self.tell_friends(game, told, list).await;
+        false
+    }
+
+    async fn tell_friends(&self, game: &Sender, told: &mut Told, list: Vec<Friend>) {
+        game.send(ToGame::Friends { list: list.clone() }).await;
+        (told.friends, told.friends_at) = (Some(list), Instant::now());
+    }
+
+    /// Yes or no, inside the game, to an invite on its list. A code goes to the game before the answer does.
+    async fn answer(&self, id: &str, invite: &str, yes: bool, game: &Sender) -> Result<(), &'static str> {
+        if !self.waiting(id).iter().any(|w| w.id == invite) {
+            return Err("gone");
+        }
+        let join = self.inner.tether.answer_from_game(invite, yes).await?;
+        if let Some(InviteJoin::Text(t)) = &join
+            && let Some(code) = code_in(id, t.expose())
+        {
+            game.send(ToGame::Join { code }).await;
+        }
+        Ok(())
+    }
+
     /// Called by the launcher just before the game starts.
     fn open_link(&self, id: &GameId) -> std::io::Result<BTreeMap<String, String>> {
         let id = id.0.clone();
-        let snap = self.inner.tether.snapshot();
-        let me = snap.me.filter(|_| snap.signed_in).map(|m| self.person(&m.id, &m.name));
+        let (me, can) = self.me();
         let join = lock(&self.inner.joins).remove(&id).filter(|(_, at)| at.elapsed() < JOIN_FOR).map(|(c, _)| c);
-        let link = Link::open(ToGame::Welcome { v: VERSION, me, lang: language(|v| std::env::var(v).ok()), join }, Limits::default())?;
+        let told = Told { me: me.clone(), can: can.clone(), friends: None, friends_at: Instant::now(), invites: Vec::new() };
+        let link = Link::open(ToGame::Welcome { v: VERSION, me, lang: language(|v| std::env::var(v).ok()), join, can }, Limits::default())?;
         let env = link.env().clone();
         let n = {
             let mut s = lock(&self.inner.starts);
@@ -312,7 +408,7 @@ impl Games {
         let state = LinkState { game: id.clone(), ..LinkState::default() };
         lock(&self.inner.links).insert(id.clone(), Live { n, sender: link.sender.clone(), state });
         let me = self.clone();
-        tokio::spawn(async move { me.listen(id, n, link).await });
+        tokio::spawn(async move { me.listen(id, n, link, told).await });
         Ok(env)
     }
 
@@ -330,13 +426,34 @@ impl Games {
         (self.inner.tell)(&state);
     }
 
-    async fn listen(&self, id: String, n: u64, mut link: Link) {
+    async fn listen(&self, id: String, n: u64, mut link: Link, mut told: Told) {
         let inviting = Arc::new(Semaphore::new(INVITES_AT_ONCE));
-        while let Some(m) = link.events.recv().await {
+        let answering: Arc<Mutex<HashSet<String>>> = Arc::default();
+        let mut changes = self.inner.tether.changes();
+        // The game is there; it has friends to hear about later.
+        let (mut connected, mut later) = (false, false);
+        loop {
+            let m = tokio::select! {
+                m = link.events.recv() => match m {
+                    Some(m) => m,
+                    None => break,
+                },
+                Ok(()) = changes.changed(), if connected => {
+                    later = self.tell_news(&id, &link.sender, &mut told).await;
+                    continue;
+                }
+                _ = tokio::time::sleep(FRIENDS_EVERY.saturating_sub(told.friends_at.elapsed())), if later => {
+                    later = self.tell_news(&id, &link.sender, &mut told).await;
+                    continue;
+                }
+            };
             match m {
                 FromGame::Connected { build } => {
                     tracing::info!("{id}: build {build} is connected");
                     self.change(&id, n, |s| s.connected = true);
+                    connected = true;
+                    // What waits already, and what changed while it started.
+                    self.tell_news(&id, &link.sender, &mut told).await;
                 }
                 FromGame::Ready => {
                     self.change(&id, n, |s| s.ready = true);
@@ -345,9 +462,9 @@ impl Games {
                 }
                 FromGame::State { text, joinable } => self.change(&id, n, |s| (s.text, s.joinable) = (text, joinable)),
                 FromGame::Friends => {
-                    let name = self.name(&id);
-                    let list = self.inner.tether.snapshot().friends.iter().map(|f| Friend { person: self.person(&f.id, &f.name), playing: plays(f, &id, &name) }).collect();
-                    link.sender.send(ToGame::Friends { list }).await;
+                    let list = self.friends(&id);
+                    self.tell_friends(&link.sender, &mut told, list).await;
+                    later = false;
                 }
                 FromGame::Invite { to, code } => {
                     let (me, id, sender) = (self.clone(), id.clone(), link.sender.clone());
@@ -360,6 +477,26 @@ impl Games {
                         sender.send(ToGame::Invited { to, ok: r.is_ok(), error: r.err().map(String::from) }).await;
                         drop(slot);
                     });
+                }
+                FromGame::Answer { id: invite, yes } => {
+                    // Said twice: the first one's answer is the answer.
+                    if !lock(&answering).insert(invite.clone()) {
+                        continue;
+                    }
+                    let (me, id, sender, answering) = (self.clone(), id.clone(), link.sender.clone(), answering.clone());
+                    let slot = inviting.clone().try_acquire_owned();
+                    tokio::spawn(async move {
+                        let r = match &slot {
+                            Ok(_) => me.answer(&id, &invite, yes, &sender).await,
+                            Err(_) => Err("too_many"),
+                        };
+                        lock(&answering).remove(&invite);
+                        sender.send(ToGame::Answered { id: invite, ok: r.is_ok(), error: r.err().map(String::from) }).await;
+                    });
+                }
+                // Not something tether lets grapple do.
+                FromGame::Add { .. } => {
+                    link.sender.send(ToGame::Added { ok: false, error: Some("unavailable".into()) }).await;
                 }
                 // tether has no passes yet.
                 FromGame::Pass { .. } => {
@@ -725,6 +862,86 @@ done
             assert_eq!(w.heard("join").len(), 1);
             w.stop().await;
             assert_eq!(lock(&w.states).last().unwrap(), &LinkState { game: w.id.clone(), ..LinkState::default() });
+        }
+
+        /// What the game's own social list shows: friends as they change, invites with yes and no.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn friends_and_invites_inside_the_game() {
+            let w = World::new(true).await;
+            w.publish("0.1.1", 1);
+            w.install().await;
+            // From a friend, an open invite to this game, with or without something to join; or to another game.
+            let invited = |id: &str, game: &str, code: Option<&str>| {
+                let i = json!({ "id": id, "channel_id": "5", "message_id": id, "sender_id": "200", "recipient_id": "100", "game": { "id": game, "name": "Ours", "image": null },
+                    "state": "sent", "joinable": code.is_some(), "created_at": "2026-12-29T00:00:00.000Z", "expires_at": "2099-01-01T00:00:00.000Z" });
+                w.fake.with(|s| {
+                    s.invites.push(i.clone());
+                    if let Some(c) = code {
+                        s.joins.insert(id.into(), json!({ "kind": "text", "value": format!("{}1:{c}", w.slug) }));
+                    }
+                });
+                w.fake.cmd(ServerCmd::Send("GAME_INVITE_CREATE", json!({ "invite": i })));
+            };
+            let wire = format!("manual:{}", w.slug);
+            let ids = |v: &Value| v["list"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+            let last = |t: &str| w.heard(t).pop().unwrap_or_default();
+
+            // One waits before the game starts: told right after the welcome.
+            invited("11", &wire, Some("room-1"));
+            until("the invite", || !w.svc.invites_snapshot().invites.is_empty()).await;
+            w.games.play(&w.game()).await;
+            until("the list", || !w.heard("invites").is_empty()).await;
+            assert_eq!(w.heard("welcome")[0]["can"], json!(["presence", "invites"]));
+            assert_eq!(last("invites")["list"], json!([{ "id": "11", "kind": "game", "from": { "id": "200", "name": "Rowan", "avatar": null }, "expires": 4_070_908_800i64, "joinable": true }]));
+            // Another game's is not its business, and cannot be answered from here.
+            invited("12", "steam:252950", None);
+            invited("13", &wire, None);
+            until("two", || ids(&last("invites")).len() == 2).await;
+            assert!(!ids(&last("invites")).contains(&"12".to_string()));
+            w.say(&[json!({"t": "answer", "id": "12", "yes": true}), json!({"t": "add", "name": "mira"})]).await;
+            until("no", || w.heard("answered").iter().any(|a| *a == json!({"t": "answered", "id": "12", "ok": false, "error": "gone"}))).await;
+            assert_eq!(w.fake.invite("12")["state"], "sent");
+            until("add", || w.heard("added") == [json!({"t": "added", "ok": false, "error": "unavailable"})]).await;
+
+            // Yes: the code, then the answer, and it leaves the list. Said twice, joined once.
+            w.say(&[json!({"t": "answer", "id": "11", "yes": true}), json!({"t": "answer", "id": "11", "yes": true})]).await;
+            until("yes", || w.heard("answered").iter().any(|a| a["id"] == "11" && a["ok"] == true)).await;
+            assert_eq!(w.heard("join"), [json!({"t": "join", "code": "room-1"})]);
+            until("one left", || ids(&last("invites")) == ["13"]).await;
+            assert_eq!(w.fake.invite("11")["state"], "accepted");
+            // No.
+            w.say(&[json!({"t": "answer", "id": "13", "yes": false})]).await;
+            until("none left", || ids(&last("invites")).is_empty()).await;
+            assert_eq!(w.fake.invite("13")["state"], "declined");
+            assert_eq!(w.heard("join").len(), 1);
+
+            // Friends: nothing unasked, then again at every change, not more often than every 2 s.
+            let mira = |game: Option<&str>| {
+                let a: Vec<Value> = game.iter().map(|g| json!({ "name": g, "type": 0, "created_at": 2, "timestamps": { "start": 1 } })).collect();
+                w.fake.cmd(ServerCmd::Send("PRESENCE_UPDATE", json!({ "user": { "id": "300" }, "status": if a.is_empty() { "offline" } else { "online" }, "activities": a })));
+            };
+            assert!(w.heard("friends").is_empty());
+            let find = |v: &Value| v["list"].as_array().unwrap().iter().find(|f| f["id"] == "300").cloned().unwrap();
+            w.say(&[json!({"t": "friends"})]).await;
+            until("friends", || w.heard("friends").len() == 1).await;
+            let asked = Instant::now();
+            for g in ["Celeste", "Doom", "Ours"] {
+                mira(Some(g));
+            }
+            until("the news", || w.heard("friends").len() == 2).await;
+            assert!(asked.elapsed() > Duration::from_millis(1500), "{:?}", asked.elapsed());
+            let f = find(&last("friends"));
+            assert_eq!((&f["online"], &f["doing"], &f["playing"]), (&json!(true), &json!("Ours"), &json!(true)));
+            mira(None);
+            until("offline", || find(&last("friends"))["online"] == false).await;
+            assert_eq!((w.heard("friends").len(), &find(&last("friends"))["doing"]), (3, &json!("")));
+
+            // Signed out while it runs: told, and everything of tether goes away.
+            assert!(w.heard("me").iter().all(|m| !m["me"].is_null()));
+            w.svc.sign_out().await.unwrap();
+            until("signed out", || last("me") == json!({"t": "me", "me": null, "can": []})).await;
+            until("no friends", || last("friends")["list"] == json!([])).await;
+            w.stop().await;
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

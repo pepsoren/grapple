@@ -787,7 +787,7 @@ exec sleep 30
     let (tx, mut links) = mpsc::unbounded_channel();
     let settings = LaunchSettings {
         grapple_link: Some(grapple_launch::grapple_game::LinkOpener::new(move |id| {
-            let link = Link::open(ToGame::Welcome { v: 1, me: None, lang: "en".into(), join: Some("code-1".into()) }, Limits::default())?;
+            let link = Link::open(ToGame::Welcome { v: 1, me: None, lang: "en".into(), join: Some("code-1".into()), can: vec![] }, Limits::default())?;
             let env = link.env().clone();
             let _ = tx.send((id.clone(), link));
             Ok(env)
@@ -809,7 +809,7 @@ exec sleep 30
     assert_eq!(tokio::time::timeout(soon, link.events.recv()).await.unwrap(), Some(FromGame::Connected { build: "0.1.7".into() }));
     assert_eq!(tokio::time::timeout(soon, link.events.recv()).await.unwrap(), Some(FromGame::Ready));
     let answer = std::fs::read_to_string(g.install_dir.as_ref().unwrap().join("builds/0.1.7/answer.txt")).unwrap();
-    assert_eq!(answer.trim(), r#"{"t":"welcome","v":1,"me":null,"lang":"en","join":"code-1"} --windowed"#);
+    assert_eq!(answer.trim(), r#"{"t":"welcome","v":1,"me":null,"lang":"en","join":"code-1","can":[]} --windowed"#);
     assert_eq!(l.running().iter().map(|r| &r.0).collect::<Vec<_>>(), [&g.id]);
 
     l.stop(&g.id).await.unwrap();

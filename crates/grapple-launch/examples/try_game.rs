@@ -6,6 +6,8 @@
 //! `<out>` are folders grapple-publish made. TRY_SECONDS: how long the game runs (default 14; 0: do not start it).
 //! TRY_JOIN: a join code to start with, as if Play was pressed on an invite while the game was closed.
 //! TRY_JOIN_LATER: a join code sent while it runs, once its menu is up.
+//! TRY_INVITE: the join code of an invite from "Mia" that arrives once the menu is up and waits for the game's answer.
+//! Asked for friends, it has four made-up ones, and Mia changes every 5 s.
 
 use grapple_core::fsutil::read_at;
 use grapple_core::job::{Control, Progress};
@@ -13,7 +15,7 @@ use grapple_core::{Art, Game, GameId, LaunchEvent, Store};
 use grapple_games::catalogue::CatalogueGame;
 use grapple_games::engine::{Engine, Hosts, Outcome};
 use grapple_games::installed;
-use grapple_games::link::{FromGame, Limits, Link, Person, ToGame, VERSION, join_code};
+use grapple_games::link::{Can, Friend, FromGame, Limits, Link, Person, ToGame, VERSION, Waiting, WaitingKind, join_code};
 use grapple_launch::grapple_game::LinkOpener;
 use grapple_launch::{LaunchSettings, Launcher, MemorySink};
 use std::error::Error;
@@ -63,6 +65,23 @@ async fn answer(c: TcpStream, dir: PathBuf) -> std::io::Result<()> {
     Ok(())
 }
 
+fn person(id: &str, name: &str) -> Person {
+    Person { id: id.into(), name: name.into(), avatar: None }
+}
+
+fn friends(slug: &str, turn: u32) -> ToGame {
+    let f = |id, name, online, doing: &str| Friend { person: person(id, name), playing: doing == slug, online, doing: doing.into() };
+    let mia = ["", slug, "Celeste"][turn as usize % 3];
+    ToGame::Friends { list: vec![f("77", "Mia", true, mia), f("78", "Leo", true, ""), f("79", "Nora", false, ""), f("80", "Theo with a rather long name", true, "Doom")] }
+}
+
+/// The list of what waits: one invite from Mia, or nothing.
+fn waiting(there: bool) -> ToGame {
+    let expires = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64 + 900;
+    let w = Waiting { id: "9".into(), kind: WaitingKind::Game, from: person("77", "Mia"), expires, joinable: true };
+    ToGame::Invites { list: if there { vec![w] } else { vec![] } }
+}
+
 fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
@@ -77,7 +96,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         Ok(c) if !join_code(&c) => Err(format!("{var} is not a join code: 1 to 200 of A-Z a-z 0-9 _ -")),
         c => Ok(c.ok()),
     };
-    let (join, later) = (code("TRY_JOIN")?, code("TRY_JOIN_LATER")?);
+    let (join, later, invite) = (code("TRY_JOIN")?, code("TRY_JOIN_LATER")?, code("TRY_INVITE")?);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let url = leak(format!("http://{}/{slug}.json", listener.local_addr()?));
@@ -112,13 +131,53 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let g = Game { id: id.clone(), store: Store::Grapple, name: slug.into(), sort_name: slug.into(), installed: true, install_dir: Some(dir.clone()), size_bytes: None, art: Art::default(), store_playtime_min: 0, last_played: None, status: None };
     let started = Instant::now();
     let opener = LinkOpener::new(move |_| {
-        let mut later = later.clone();
+        let (mut later, mut invite) = (later.clone(), invite.clone());
         let me = Person { id: "1".into(), name: "Sam".into(), avatar: None };
-        let mut link = Link::open(ToGame::Welcome { v: VERSION, me: Some(me), lang: "en".into(), join: join.clone() }, Limits::default())?;
+        let mut link = Link::open(ToGame::Welcome { v: VERSION, me: Some(me), lang: "en".into(), join: join.clone(), can: vec![Can::Presence, Can::Invites] }, Limits::default())?;
         let env = link.env().clone();
         tokio::spawn(async move {
-            while let Some(m) = link.events.recv().await {
+            // Made-up friends, once the game asked: one of them starts and stops playing every 5 s.
+            let (mut asked, mut turn, mut every) = (false, 0, tokio::time::interval(Duration::from_secs(5)));
+            loop {
+                let m = tokio::select! {
+                    m = link.events.recv() => match m {
+                        Some(m) => m,
+                        None => break,
+                    },
+                    _ = every.tick(), if asked => {
+                        turn += 1;
+                        link.sender.send(friends(slug, turn)).await;
+                        continue;
+                    }
+                };
                 println!("{:.1} s: the game says {m:?}", started.elapsed().as_secs_f64());
+                match &m {
+                    FromGame::Friends => {
+                        asked = true;
+                        every.reset();
+                        link.sender.send(friends(slug, turn)).await;
+                    }
+                    FromGame::Ready if invite.is_some() => {
+                        println!("{:.1} s: an invite from Mia", started.elapsed().as_secs_f64());
+                        link.sender.send(waiting(true)).await;
+                    }
+                    FromGame::Answer { id, yes } => {
+                        let code = invite.take_if(|_| id == "9");
+                        let ok = code.is_some();
+                        if let (true, Some(code)) = (*yes, code) {
+                            link.sender.send(ToGame::Join { code }).await;
+                        }
+                        link.sender.send(ToGame::Answered { id: id.clone(), ok, error: (!ok).then(|| "gone".into()) }).await;
+                        link.sender.send(waiting(false)).await;
+                    }
+                    FromGame::Invite { to, .. } => {
+                        link.sender.send(ToGame::Invited { to: to.clone(), ok: true, error: None }).await;
+                    }
+                    FromGame::Add { .. } => {
+                        link.sender.send(ToGame::Added { ok: false, error: Some("unavailable".into()) }).await;
+                    }
+                    _ => {}
+                }
                 if m == FromGame::Ready
                     && let Some(code) = later.take()
                 {

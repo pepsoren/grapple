@@ -160,6 +160,8 @@ pub struct InviteDto {
     pub play: Option<&'static str>,
     /// The library game it matched (for its art), if any.
     pub library_game: Option<String>,
+    /// A `join` payload came with it.
+    pub joinable: bool,
 }
 
 /// The invite a deep link opened (one Play button, pressed by the person).

@@ -541,6 +541,7 @@ impl Backend {
             answered_at: None,
             play: (!outgoing).then(|| action.kind()),
             library_game: action.library_game().map(String::from),
+            joinable: false,
         }
     }
 

@@ -47,6 +47,10 @@ pub enum FromGame {
     Pass { server: String },
     /// Its server said this build is too old.
     Update,
+    /// Yes or no to something on the [`ToGame::Invites`] list. Answer with [`ToGame::Answered`].
+    Answer { id: String, yes: bool },
+    /// Send a friend request to this name. Answer with [`ToGame::Added`].
+    Add { name: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -68,6 +72,13 @@ enum Line {
         server: String,
     },
     Update,
+    Answer {
+        id: String,
+        yes: bool,
+    },
+    Add {
+        name: String,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -96,6 +107,38 @@ pub struct Friend {
     pub person: Person,
     /// Playing this game now.
     pub playing: bool,
+    pub online: bool,
+    /// The name of the game they are in, any game ([`label`]); empty: none.
+    pub doing: String,
+}
+
+/// Something that waits for the player's yes or no.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Waiting {
+    pub id: String,
+    pub kind: WaitingKind,
+    pub from: Person,
+    /// Unix seconds.
+    pub expires: i64,
+    /// It brings a code: yes is followed by [`ToGame::Join`].
+    pub joinable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WaitingKind {
+    /// An invite to the game on this link.
+    Game,
+}
+
+/// What of tether a game can use over this link ([`ToGame::Welcome`]'s `can`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Can {
+    /// The friends list, with who is online and what they play.
+    Presence,
+    /// Invites, both ways.
+    Invites,
 }
 
 /// What grapple says.
@@ -109,9 +152,31 @@ pub enum ToGame {
         lang: String,
         /// An invite's code to join at once.
         join: Option<String>,
+        /// Empty when signed out.
+        can: Vec<Can>,
+    },
+    /// Signed in or out, or something else about `me` and `can` changed since `welcome`.
+    Me {
+        me: Option<Person>,
+        can: Vec<Can>,
     },
     Friends {
         list: Vec<Friend>,
+    },
+    /// Everything that waits for an answer, at every change.
+    Invites {
+        list: Vec<Waiting>,
+    },
+    Answered {
+        id: String,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Added {
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     /// The player pressed Play on an invite while the game was running.
     Join {
@@ -141,7 +206,11 @@ impl std::fmt::Debug for ToGame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             ToGame::Welcome { .. } => "Welcome",
+            ToGame::Me { .. } => "Me",
             ToGame::Friends { .. } => "Friends",
+            ToGame::Invites { .. } => "Invites",
+            ToGame::Answered { .. } => "Answered",
+            ToGame::Added { .. } => "Added",
             ToGame::Join { .. } => "Join",
             ToGame::Invited { .. } => "Invited",
             ToGame::Pass { .. } => "Pass",
@@ -152,6 +221,11 @@ impl std::fmt::Debug for ToGame {
 /// A join code: made by the game's server, at most 200 characters of `A-Z a-z 0-9 _ -`.
 pub fn join_code(s: &str) -> bool {
     !s.is_empty() && s.len() <= 200 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Text that goes to or comes from a game: one line, at most 64 characters.
+pub fn label(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect()
 }
 
 /// An id or server name in a message.
@@ -290,7 +364,7 @@ async fn talk(stream: BufReader<TcpStream>, welcome: ToGame, mut outgoing: mpsc:
         while read_line(&mut r, MAX_LINE, &mut line).await?.is_some() {
             let m = match serde_json::from_slice::<Line>(&line) {
                 Ok(Line::Ready) => FromGame::Ready,
-                Ok(Line::State { text, joinable }) => FromGame::State { text: text.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect(), joinable },
+                Ok(Line::State { text, joinable }) => FromGame::State { text: label(&text), joinable },
                 Ok(Line::Friends) => FromGame::Friends,
                 Ok(Line::Invite { to, code }) if short_id(&to) && join_code(&code) => FromGame::Invite { to, code },
                 Ok(Line::Invite { to, .. }) => {
@@ -307,6 +381,14 @@ async fn talk(stream: BufReader<TcpStream>, welcome: ToGame, mut outgoing: mpsc:
                     continue;
                 }
                 Ok(Line::Update) => FromGame::Update,
+                Ok(Line::Answer { id, yes }) if short_id(&id) => FromGame::Answer { id, yes },
+                Ok(Line::Answer { id, .. }) => {
+                    if let Some(s) = own.upgrade() {
+                        let _ = s.send(ToGame::Answered { id: label(&id), ok: false, error: Some("invalid".into()) }).await;
+                    }
+                    continue;
+                }
+                Ok(Line::Add { name }) => FromGame::Add { name: label(&name) },
                 Ok(Line::Unknown) | Err(_) => continue,
             };
             if tell.send(m).await.is_err() {
