@@ -1,8 +1,8 @@
 // The Store route: one scroller, three pages (front, game, wishlist) with a way back. Store settings are in
 // Settings › Store.
 import { useEffect, useLayoutEffect } from 'react'
+import { isPageKey } from '../../lib/keys'
 import { registerStoreScroller, storeBack, storeNav, useStoreNav } from '../../lib/store-nav'
-import { uiStore } from '../../lib/ui'
 import { Front } from './Front'
 import { GamePage } from './GamePage'
 import { WishlistPage } from './WishlistPage'
@@ -24,10 +24,9 @@ export default function StoreRoot({ scroller }: { scroller: React.RefObject<HTML
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || uiStore.get().menu) return
-      const el = document.activeElement as HTMLElement | null
-      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) return
-      if (storeNav.get().page.kind !== 'front') storeBack()
+      if (e.key !== 'Escape' || !isPageKey(e) || storeNav.get().page.kind === 'front') return
+      e.preventDefault()
+      storeBack()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)

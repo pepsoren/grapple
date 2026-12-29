@@ -1,7 +1,7 @@
 // Mirrors crates/grapple-download/src/types.rs (docs/DOWNLOADS_PLAN.md "Tauri commands, events and types").
 import type { GameId } from './types'
 
-export type DlStore = 'steam' | 'epic'
+export type DlStore = 'steam' | 'epic' | 'grapple'
 export type DlState = 'queued' | 'starting' | 'downloading' | 'verifying' | 'installing' | 'paused' | 'done' | 'error'
 
 export interface DlItem {

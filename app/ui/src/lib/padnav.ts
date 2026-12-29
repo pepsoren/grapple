@@ -4,6 +4,7 @@
 // Where a page already has keys (Home's shelf and Enter to play, the palette, the Collection list, Escape) the
 // action becomes that key, so both inputs do the same thing.
 import { events } from './ipc'
+import { LAYERS as OVER, topLayer } from './keys'
 import { focusTick, noteOther, notePad, startPads } from './pads'
 import { expand, sessionStore } from './session'
 import { settingsStore } from './settings'
@@ -62,7 +63,7 @@ const FOCUSABLE = [
   CARDS, '[data-pad]',
 ].join(',')
 /** Open layers, topmost last in the document: the focus stays inside the last visible one. */
-const LAYERS = '.pal, [role="dialog"], [aria-modal="true"], .modal, [role="menu"], .drawer.open, .dl-pop, .menu'
+const LAYERS = `${OVER}, .drawer.open`
 
 function visible(el: Element): boolean {
   const r = el.getBoundingClientRect()
@@ -177,7 +178,7 @@ function confirm() {
   }
   if (arrowField(el)) return key('Enter', el)
   if (el.matches('.shelf .tile, .clist .crow')) return key('Enter', el)
-  if (el.matches('.lib .grid .card')) {
+  if (el.matches('.lib .grid .card:not(.add)')) {
     // Select it (Home scrolls up to it), then the focus goes to its Play button.
     el.click()
     requestAnimationFrame(() => {
@@ -215,6 +216,8 @@ function act(a: PadAction) {
       openPalette()
       return
     case 'menu': {
+      // Behind the search or a dialog it would be another game than the one in front.
+      if (topLayer()) return
       const id = gameOf(document.activeElement)
       if (!id) return
       const r = (current ?? document.activeElement ?? document.body).getBoundingClientRect()

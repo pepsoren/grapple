@@ -1,9 +1,10 @@
 // Launch / playing state, driven by the backend's events. The UI never decides a game is running.
 import { api, events } from './ipc'
 import { createStore, useStore } from './store'
-import { refreshGames } from './games'
+import { gameById, refreshGames } from './games'
 import { settingsStore } from './settings'
 import type { GameId, LaunchEvent } from './types'
+import { toast } from './ui'
 
 export interface Step {
   label: string
@@ -26,8 +27,25 @@ const idle: SessionState = { phase: 'idle', game: null, steps: [], startedAt: nu
 export const sessionStore = createStore<SessionState>(idle)
 export const useSession = <S>(select: (s: SessionState) => S) => useStore(sessionStore, select)
 
+/** The shown game is over: another one may still run. Only when none does, grapple comes back (or stays hidden). */
+async function gameOver(game: GameId) {
+  const rest = (await api.running().catch(() => [])).filter(([id]) => id !== game)
+  const s = sessionStore.get()
+  if (s.phase !== 'playing' || s.game !== game) return // something else started meanwhile
+  const next = rest[rest.length - 1]
+  if (next) return sessionStore.set({ game: next[0], startedAt: next[1] })
+  const back = settingsStore.get().on_game_exit !== 'stay'
+  if (s.compact) {
+    void api.setCompact(false).then(() => { if (!back) void api.hideMain() })
+  }
+  if (s.hid && back) void api.showMain()
+  sessionStore.set(idle)
+}
+
 export function handleLaunchEvent(e: LaunchEvent) {
   const s = sessionStore.get()
+  // Several games can run at once; one is shown.
+  const other = 'game' in e && (s.phase === 'launching' || s.phase === 'playing') && s.game !== null && e.game !== s.game
   switch (e.kind) {
     case 'step': {
       const steps = s.steps.some((x) => x.label === e.label)
@@ -37,27 +55,23 @@ export function handleLaunchEvent(e: LaunchEvent) {
       break
     }
     case 'running': {
+      // Seen while another game is starting: that one stays on screen.
+      if (other && s.phase === 'launching') break
       // Only a game grapple started changes the window (Settings › General › When a game starts).
       const mode = s.phase === 'launching' ? settingsStore.get().on_game_start : 'keep'
-      const compact = mode === 'card'
-      const hid = mode === 'hide'
-      sessionStore.set({ phase: 'playing', game: e.game, startedAt: e.started_at, compact, hid, steps: [] })
-      if (compact) void api.setCompact(true)
-      if (hid) void api.hideMain()
+      sessionStore.set({
+        phase: 'playing', game: e.game, startedAt: e.started_at, compact: s.compact || mode === 'card', hid: s.hid || mode === 'hide', steps: [],
+      })
+      if (mode === 'card') void api.setCompact(true)
+      if (mode === 'hide') void api.hideMain()
       break
     }
-    case 'exited': {
-      // When the game closes: bring grapple back, or stay hidden.
-      const back = settingsStore.get().on_game_exit !== 'stay'
-      if (s.compact) {
-        void api.setCompact(false).then(() => { if (!back) void api.hideMain() })
-      }
-      if (s.hid && back) void api.showMain()
-      sessionStore.set(idle)
+    case 'exited':
+      if (!other && s.phase === 'playing') void gameOver(e.game)
       void refreshGames()
       break
-    }
     case 'failed':
+      if (other) break
       if (s.compact) void api.setCompact(false)
       if (s.hid) void api.showMain() // the failure needs to be seen
       sessionStore.set({ ...idle, phase: 'failed', game: e.game, message: e.message })
@@ -67,11 +81,17 @@ export function handleLaunchEvent(e: LaunchEvent) {
 
 export function dismissFailure() {
   sessionStore.set(idle)
+  void showRunning()
 }
 
 export function play(id: GameId) {
   const s = sessionStore.get()
-  if (s.phase === 'launching' || s.phase === 'playing') return
+  if (s.phase === 'launching') return
+  if (s.phase === 'playing') {
+    const name = gameById(s.game)?.name ?? 'your game'
+    toast(s.game === id ? `${name} is already running` : `Close ${name} first`)
+    return
+  }
   api.launch(id).catch((e) => sessionStore.set({ ...idle, phase: 'failed', game: id, message: String(e) }))
 }
 
@@ -88,17 +108,20 @@ export function expand() {
   }
 }
 
+/** A game that already runs (grapple was restarted, the watcher saw it, or another one failed to start next to it). */
+async function showRunning() {
+  const [first] = await api.running()
+  if (first && sessionStore.get().phase === 'idle') {
+    sessionStore.set({ phase: 'playing', game: first[0], startedAt: first[1], compact: false, hid: false })
+  }
+}
+
 let started = false
 export function startSession() {
   if (started) return
   started = true
-  void events.launchStarted((e) => sessionStore.set({ ...idle, phase: 'launching', game: e.game }))
+  // The window may still be the card, or hidden, for the game before: that stays until it is put back.
+  void events.launchStarted((e) => sessionStore.set((s) => ({ ...idle, compact: s.compact, hid: s.hid, phase: 'launching', game: e.game })))
   void events.launchEvent(handleLaunchEvent)
-  // A game may already be running (Grapple was restarted, or the watcher saw it).
-  void api.running().then((r) => {
-    const first = r[0]
-    if (first && sessionStore.get().phase === 'idle') {
-      sessionStore.set({ phase: 'playing', game: first[0], startedAt: first[1], compact: false, hid: false })
-    }
-  })
+  void showRunning()
 }

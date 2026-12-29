@@ -2,8 +2,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { DlItem } from '../../lib/download-types'
+import { storeLabel } from '../../lib/format'
 
-export const StoreBadge = ({ store }: { store: DlItem['store'] }) => <span className="dl-badge">{store === 'epic' ? 'Epic' : 'Steam'}</span>
+export const StoreBadge = ({ store, full }: { store: DlItem['store']; full?: boolean }) => <span className="dl-badge">{storeLabel({ store }, full)}</span>
 
 export const Bar = ({ value, warn, className = '' }: { value: number; warn?: boolean; className?: string }) => (
   <div className={`dl-bar${warn ? ' warn' : ''} ${className}`}><i style={{ width: `${Math.round(Math.max(0, Math.min(1, value)) * 1000) / 10}%` }} /></div>

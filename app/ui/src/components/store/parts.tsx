@@ -1,5 +1,5 @@
 // Small pieces every store page shares: art, prices, the "Like" stack, open-a-game props.
-import type { KeyboardEvent } from 'react'
+import { asButton } from '../../lib/keys'
 import { advantage, leadPrice, money } from '../../lib/store-format'
 import { openStoreGame } from '../../lib/store-nav'
 import type { Similar, StoreArt, StoreGame, StorePrice } from '../../lib/store-types'
@@ -24,14 +24,12 @@ export function Img({ src, eager, alt = '' }: { src?: string; eager?: boolean; a
   )
 }
 
-/** Click + Enter to open a game's page. */
-export function openProps(key: string) {
-  return {
-    role: 'button' as const,
-    tabIndex: 0,
-    onClick: () => openStoreGame(key),
-    onKeyDown: (e: KeyboardEvent) => { if (e.key === 'Enter') openStoreGame(key) },
-  }
+/** Click, Enter or Space opens a game's page. */
+export const openProps = (key: string) => asButton(() => openStoreGame(key))
+
+/** The store did not answer: say so, once, with a way to ask again. */
+export function Unreachable({ retry }: { retry: () => void }) {
+  return <div className="st-empty"><span>Can't reach the store</span><button className="st-btn" onClick={retry}>Retry</button></div>
 }
 
 /** One store's price: "-40% R 185.00 R 111.00", or just "R 699.00". */

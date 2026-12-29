@@ -1,8 +1,8 @@
 // Home's "Games we think you'd like" (mockups/06-store.html, screen B): your five strongest matches.
 import { useEffect } from 'react'
 import { loadHomePicks, useStoreData } from '../../lib/store-data'
-import { openStore, openStoreGame } from '../../lib/store-nav'
-import { Img, Like, Price, headerArt } from './parts'
+import { openStore } from '../../lib/store-nav'
+import { Img, Like, Price, headerArt, openProps } from './parts'
 
 export function HomePicks() {
   const picks = useStoreData((s) => s.homePicks)
@@ -16,7 +16,7 @@ export function HomePicks() {
       </div>
       <div className="st-hp-grid">
         {picks.slice(0, 5).map((g) => (
-          <div className="st-hp" key={g.key} role="button" tabIndex={0} onClick={() => openStoreGame(g.key)} onKeyDown={(e) => { if (e.key === 'Enter') openStoreGame(g.key) }}>
+          <div className="st-hp" key={g.key} {...openProps(g.key)}>
             <div className="st-himg"><Img src={headerArt(g.art)} /></div>
             <div className="st-hpi">
               <b>{g.name}</b>

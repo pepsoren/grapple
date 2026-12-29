@@ -2,13 +2,13 @@
 // lay their games out differently. Rendered from the cache first; sections refresh in the background.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { storeApi, type StoreFilters } from '../../lib/store-api'
-import { loadTier, showHiddenNew, startStore, storeData, toggleWishlist, updateStoreSettings, useStoreData } from '../../lib/store-data'
+import { loadFront, loadTier, showHiddenNew, startStore, storeData, toggleWishlist, updateStoreSettings, useStoreData } from '../../lib/store-data'
 import { advantage, bestDiscount, currencyLabel, money, priceOn, storeName, tierLabel, tiersFor } from '../../lib/store-format'
 import { openStoreGame, openStoreSettings, openWishlist, storeSearch, useStoreSearch } from '../../lib/store-nav'
 import type { StoreFront, StoreGame, StoreKind } from '../../lib/store-types'
 import { SearchIcon } from '../Icons'
 import { Pop } from './Pop'
-import { Card, Cheaper, Heart, Img, Like, Price, coverArt, headerArt, heroArt, openProps } from './parts'
+import { Card, Cheaper, Heart, Img, Like, Price, Unreachable, coverArt, headerArt, heroArt, openProps } from './parts'
 import '../../styles/store-page.css'
 
 const HERO_MS = 9000
@@ -71,6 +71,13 @@ function Bar({ front, q, setQ, filters, setFilters }: {
   const stores = settings?.stores ?? { steam: true, epic: true }
   const storeLabel = [stores.steam && 'Steam', stores.epic && 'Epic'].filter(Boolean).join(', ') || 'None'
   const set = (patch: Partial<StoreFilters>) => setFilters({ ...filters, ...patch })
+  // "Under" is a row of the front page: a search or genre would hide it.
+  const showTier = (tier: number) => {
+    void loadTier(tier)
+    setQ('')
+    set({ genre: undefined })
+    requestAnimationFrame(() => document.getElementById('st-under')?.scrollIntoView({ block: 'start' }))
+  }
   return (
     <div className="st-bar glass">
       <div className="st-title">Store</div>
@@ -98,7 +105,7 @@ function Bar({ front, q, setQ, filters, setFilters }: {
         {(close) => (
           <>
             {tiersFor(cur).map((t) => (
-              <button key={t} onClick={() => { void loadTier(t); document.getElementById('st-under')?.scrollIntoView({ block: 'start' }); close() }}>Under {tierLabel(t, cur)}</button>
+              <button key={t} onClick={() => { showTier(t); close() }}>Under {tierLabel(t, cur)}</button>
             ))}
           </>
         )}
@@ -350,6 +357,8 @@ function Genres({ items, pick }: { items: StoreFront['genres']; pick: (g: string
 /** Search + filters replace the rows until cleared. */
 function Results({ q, filters }: { q: string; filters: StoreFilters }) {
   const [games, setGames] = useState<StoreGame[] | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [again, setAgain] = useState(0)
   const settings = useStoreData((s) => s.settings)
   const seq = useRef(0)
   const key = JSON.stringify([q, filters, settings?.stores, settings?.hideAdult, settings?.displayCurrency])
@@ -357,15 +366,17 @@ function Results({ q, filters }: { q: string; filters: StoreFilters }) {
     const mine = ++seq.current
     const t = setTimeout(() => {
       storeApi.search(q.trim(), filters)
-        .then((r) => { if (mine === seq.current) setGames(r) })
-        .catch(() => { if (mine === seq.current) setGames([]) })
+        .then((r) => { if (mine === seq.current) { setGames(r); setFailed(false) } })
+        .catch(() => { if (mine === seq.current) { setGames(null); setFailed(true) } })
     }, 220)
     return () => clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key])
+  }, [key, again])
   return (
     <section className="st-results">
       <div className="st-rh"><h3>{q.trim() ? 'Results' : (filters.genre ?? 'Games')}</h3></div>
+      {failed && <Unreachable retry={() => { setFailed(false); setAgain((n) => n + 1) }} />}
+      {!games && !failed && <div className="st-note">Searching…</div>}
       {games && !games.length && <div className="st-note">Nothing found.</div>}
       <div className="st-rgrid">{(games ?? []).map((g) => <Card key={g.key} g={g} />)}</div>
     </section>
@@ -389,13 +400,7 @@ export function Front() {
     const hero = top.current?.querySelector('.st-hero') as HTMLElement | null
     if (sc && hero) sc.scrollTo({ top: Math.max(sc.scrollTop, hero.offsetHeight - 164), behavior: 'smooth' })
   }, [searching])
-  if (!front) {
-    return (
-      <div className="st-empty">
-        {failed ? <><span>Can't reach the store</span><button className="st-btn" onClick={() => { storeData.set({ failed: false }); void storeApi.front().then((f) => storeData.set({ front: f })).catch(() => storeData.set({ failed: true })) }}>Retry</button></> : null}
-      </div>
-    )
-  }
+  if (!front) return failed ? <Unreachable retry={() => { storeData.set({ failed: false }); void loadFront() }} /> : null
   return (
     <div ref={top}>
       <Hero games={front.featured} />

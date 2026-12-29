@@ -2,8 +2,9 @@ import '../styles/collection.css'
 import { useEffect, useMemo, useRef } from 'react'
 import { ago, bucket, hoursLong, hoursShort, nowSec, storeLabel } from '../lib/format'
 import { gameById, loadStats, select, toggleFavourite, useGames } from '../lib/games'
+import { asButton, isPageKey } from '../lib/keys'
 import { createStore, useStore } from '../lib/store'
-import { installGame, removeManual } from '../lib/library'
+import { removeManual } from '../lib/library'
 import { play } from '../lib/session'
 import type { Game } from '../lib/types'
 import { tether, useTether } from '../tether'
@@ -11,7 +12,8 @@ import { Avatar } from './Avatar'
 import { Cover, Icon, backdrop, url } from './Art'
 import { Bars } from './Home'
 import { UninstallButton } from './downloads/Uninstall'
-import { DownloadIcon, HomeIcon, PlayIcon, SearchIcon, StarIcon } from './Icons'
+import { HomeIcon, SearchIcon, StarIcon } from './Icons'
+import { PlayButton } from './PlayButton'
 import { openGameMenu } from '../lib/ui'
 
 type Filter = 'All' | 'Installed' | 'Played' | 'Never played' | 'Epic'
@@ -50,10 +52,10 @@ function Row({ g, on, onPick }: { g: Game; on: boolean; onPick: (id: string) => 
   const fr = t.signedIn ? tether.friendsIn(t, g.id) : []
   const st = statusLabel(g)
   return (
-    <div className={`crow${g.installed ? '' : ' off'}${on ? ' on' : ''}`} data-c={g.id} onClick={() => onPick(g.id)} onContextMenu={(e) => openGameMenu(e, g.id)}>
+    <div className={`crow${g.installed ? '' : ' off'}${on ? ' on' : ''}`} data-c={g.id} aria-current={on} {...asButton(() => onPick(g.id))} onContextMenu={(e) => openGameMenu(e, g.id)}>
       <Icon g={g} />
       <span className="nm">{g.name}</span>
-      {g.store === 'epic' && <span className="tag">EPIC</span>}
+      {(g.store === 'epic' || g.store === 'grapple') && <span className="tag">{storeLabel(g).toUpperCase()}</span>}
       {st ? <span className="hr st">{st}</span>
         : fr.length ? <span className="hr fr">{fr.map((f) => <Avatar key={f.id} f={f} />)}</span>
           : <span className="hr">{hoursShort(g.playtime_min)}</span>}
@@ -66,7 +68,7 @@ function Group({ id, title, list, sel, onPick }: { id: string; title: string; li
   if (!list.length) return null
   return (
     <>
-      <div className={`grp${shut ? ' shut' : ''}`} onClick={() => cStore.set((s) => ({ shut: { ...s.shut, [id]: !s.shut[id] } }))}>
+      <div className={`grp${shut ? ' shut' : ''}`} aria-expanded={!shut} {...asButton(() => cStore.set((s) => ({ shut: { ...s.shut, [id]: !s.shut[id] } })))}>
         <span className="ch">▾</span>{title}<span className="ct">{list.length}</span>
       </div>
       {!shut && list.map((g) => <Row key={g.id} g={g} on={sel === g.id} onPick={onPick} />)}
@@ -76,7 +78,7 @@ function Group({ id, title, list, sel, onPick }: { id: string; title: string; li
 
 function Mini({ g, onPick }: { g: Game; onPick: (id: string) => void }) {
   return (
-    <div className="mini" onClick={() => onPick(g.id)} onContextMenu={(e) => openGameMenu(e, g.id)}>
+    <div className="mini" {...asButton(() => onPick(g.id))} onContextMenu={(e) => openGameMenu(e, g.id)}>
       <div className="c"><Cover g={g} lazy /></div>
       <div className="t">{g.name}</div>
       <div className="sub">{hoursShort(g.playtime_min) || 'New'}</div>
@@ -124,7 +126,7 @@ function Overview({ games, onPick }: { games: Game[]; onPick: (id: string) => vo
       <div className="sec">
         <h3>Most played <span>all time</span></h3>
         {d.top.map((g) => (
-          <div className="mp" key={g.id} onClick={() => onPick(g.id)}>
+          <div className="mp" key={g.id} {...asButton(() => onPick(g.id))}>
             <Icon g={g} />
             <span className="nm">{g.name}</span>
             <span className="bar2"><i style={{ width: `${(g.playtime_min / d.max) * 100}%` }} /></span>
@@ -140,11 +142,15 @@ function Overview({ games, onPick }: { games: Game[]; onPick: (id: string) => vo
   )
 }
 
+const DOT: Record<Game['store'], string> = {
+  steam: 'var(--store-steam)', epic: 'var(--store-epic)', manual: 'var(--store-steam)', grapple: 'var(--accent)',
+}
+
 function GamePage({ g }: { g: Game }) {
   const stats = useGames((s) => s.stats[g.id])
   const t = useTether((s) => s)
   const fr = t.signedIn ? tether.friendsIn(t, g.id) : []
-  useEffect(() => { void loadStats(g.id) }, [g.id])
+  useEffect(() => { void loadStats(g.id) }, [g])
   const hero = url(g, 'hero')
   const bd = backdrop(g)
   const st = statusLabel(g)
@@ -163,16 +169,12 @@ function GamePage({ g }: { g: Game }) {
         <div className="name">{g.name}</div>
       </div>
       <div className="gp-bar">
-        {g.installed ? (
-          <button className="btn play" onClick={() => { select(g.id); play(g.id) }}><PlayIcon />Play</button>
-        ) : (
-          <button className="btn play neutral" onClick={() => void installGame(g)}><DownloadIcon />Install</button>
-        )}
+        <PlayButton g={g} />
         <span className="k">Played<br /><b>{hoursLong(g.playtime_min)}</b></span>
         <span className="k">Last played<br /><b>{ago(g.last_played)}</b></span>
         <span className="chip">
-          <i style={{ color: g.store === 'epic' ? 'var(--store-epic)' : 'var(--store-steam)' }} />
-          {storeLabel(g)}{g.installed ? '' : ' · not installed'}
+          <i style={{ color: DOT[g.store] }} />
+          {storeLabel(g, true)}{g.installed ? '' : ' · not installed'}
         </span>
         <button className="btn ghost" title="Favourite" onClick={() => void toggleFavourite(g.id)}><StarIcon on={g.favourite} /></button>
         {g.store === 'manual' && <button className="btn ghost" title="Remove from grapple (the program itself is not touched)" onClick={() => void removeManual(g)}>Remove</button>}
@@ -222,15 +224,24 @@ export default function Collection() {
 
   // Keyboard: arrows move through the list, letters go to search, Enter plays (like the mockup).
   useEffect(() => {
+    // The row the arrows went to: a game can be in the list twice (a favourite is also under Installed).
+    let last: HTMLElement | undefined
     const onKey = (e: KeyboardEvent) => {
+      if (!isPageKey(e, search.current)) return
       const inSearch = document.activeElement === search.current
-      if (inSearch && e.key === 'Escape') { cStore.set({ q: '' }); search.current?.blur(); return }
+      if (inSearch && e.key === 'Escape') { e.preventDefault(); cStore.set({ q: '' }); search.current?.blur(); return }
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault()
-        const rows = [...document.querySelectorAll<HTMLElement>('.clist .crow')].map((r) => r.dataset.c!)
-        let i = rows.findIndex((id) => id === cStore.get().sel)
-        i = Math.max(0, Math.min(rows.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))
-        if (rows[i]) { pick(rows[i]); requestAnimationFrame(() => document.querySelector('.clist .crow.on')?.scrollIntoView({ block: 'nearest' })) }
+        const rows = [...document.querySelectorAll<HTMLElement>('.clist .crow')]
+        const focused = rows.find((r) => r === document.activeElement)
+        const at = [focused, last].find((r) => r?.isConnected && r.dataset.c === cStore.get().sel)
+        const i = at ? rows.indexOf(at) : rows.findIndex((r) => r.dataset.c === cStore.get().sel)
+        const row = rows[Math.max(0, Math.min(rows.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))]
+        if (!row) return
+        last = row
+        pick(row.dataset.c!)
+        if (focused) row.focus({ preventScroll: true })
+        row.scrollIntoView({ block: 'nearest' })
         return
       }
       if (inSearch) return
@@ -259,7 +270,7 @@ export default function Collection() {
             <button key={k} className={filter === k ? 'on' : ''} onClick={() => cStore.set({ filter: k })}>{k} {n}</button>
           ))}
         </div>
-        <div className={`crow home${sel === null ? ' on' : ''}`} onClick={() => pick(null)}><HomeIcon />Overview</div>
+        <div className={`crow home${sel === null ? ' on' : ''}`} aria-current={sel === null} {...asButton(() => pick(null))}><HomeIcon />Overview</div>
         <div className="clist" ref={list}>
           {ql ? <Group id="res" title="Results" list={shown} sel={sel} onPick={pick} /> : (
             <>

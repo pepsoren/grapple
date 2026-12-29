@@ -11,7 +11,9 @@ import { InviteOpen, InvitePicker, JoinedToast } from './components/Invites'
 import { SignIn } from './components/SignIn'
 import { FriendsJoin, TopBar, goHome, goLibrary } from './components/TopBar'
 import { WindowButtons } from './components/WindowButtons'
-import { select, useGames } from './lib/games'
+import { gameById, select, useGames } from './lib/games'
+import { isPageKey, keepTabInside } from './lib/keys'
+import { playOrInstall } from './lib/library'
 import { expand, play, useSession } from './lib/session'
 import { openStore } from './lib/store-nav'
 import { closePalette, closeSettings, openPalette, openSettings, setDrawer, uiStore, useUi } from './lib/ui'
@@ -39,7 +41,7 @@ export default function App() {
   const gameSheet = useUi((s) => s.gameSheet !== null)
   const buttons = useWindowButtons()
 
-  // Keys on the page (the palette and the Collection handle their own while open).
+  // Keys on the page (the Collection and the store add their own); lib/keys.ts says when they are the page's.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const ui = uiStore.get()
@@ -51,23 +53,28 @@ export default function App() {
           uiStore.set({ palette: false, gameSheet: null })
           if (e.key === ',') openSettings()
           else if (page === 0) goHome(scroller.current)
-          else if (page === 1) goLibrary(scroller.current)
+          else if (page === 1) goLibrary()
           else if (page === 2) uiStore.set({ route: 'collection', menu: false })
           else openStore()
           return
         }
       }
-      const s = (document.activeElement as HTMLElement | null)?.tagName
-      if (s === 'INPUT' || s === 'TEXTAREA') return
       if (compact) {
         if (e.key === 'Escape') expand()
         return
       }
-      if (ui.palette || ui.addGame || ui.gameSheet) return
+      if (e.key === 'Escape' && ui.menu && !e.defaultPrevented) {
+        e.preventDefault()
+        uiStore.set({ menu: false })
+        return
+      }
+      keepTabInside(e)
+      if (!isPageKey(e)) return
       if (e.key === 'Escape') {
-        if (ui.menu) uiStore.set({ menu: false })
-        else if (ui.drawer) setDrawer(false)
-        else if (ui.route === 'settings') closeSettings()
+        if (!ui.drawer && ui.route !== 'settings') return
+        e.preventDefault()
+        if (ui.drawer) setDrawer(false)
+        else closeSettings()
         return
       }
       if (ui.route !== 'home') return
@@ -76,9 +83,17 @@ export default function App() {
         e.preventDefault()
         if (!shelf.length) return
         const i = Math.max(0, shelf.findIndex((g) => g.id === sel))
-        select(shelf[(i + (e.key === 'ArrowRight' ? 1 : -1) + shelf.length) % shelf.length].id)
+        const next = shelf[(i + (e.key === 'ArrowRight' ? 1 : -1) + shelf.length) % shelf.length].id
+        select(next)
+        // A focused game hands the focus on, so Enter is about the selected one.
+        if (document.activeElement?.closest('[data-game]')) {
+          requestAnimationFrame(() => document.querySelector<HTMLElement>(`.tile[data-game="${CSS.escape(next)}"]`)?.focus({ preventScroll: true }))
+        }
       } else if (e.key === 'Enter') {
-        if (sel) play(sel)
+        const g = gameById(sel)
+        if (!g) return
+        e.preventDefault()
+        playOrInstall(g)
       } else if (e.key === 'Tab') {
         e.preventDefault()
         setDrawer(!ui.drawer)

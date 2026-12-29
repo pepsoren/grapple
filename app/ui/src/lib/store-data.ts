@@ -25,17 +25,19 @@ interface StoreState {
   /** Steam-wishlist games removed from the wishlist here. */
   hiddenWishlist: HiddenWish[]
   details: Record<StoreKey, StoreGameDetail>
+  /** The game page that could not be loaded. */
+  gameFailed: StoreKey | null
   homePicks: StoreGame[]
 }
 
 export const storeData = createStore<StoreState>({
-  front: null, failed: false, settings: null, wishlist: [], currencies: [], under: null, newReleases: null, region: null, hiddenWishlist: [], details: {}, homePicks: [],
+  front: null, failed: false, settings: null, wishlist: [], currencies: [], under: null, newReleases: null, region: null, hiddenWishlist: [], details: {}, gameFailed: null, homePicks: [],
 })
 export const useStoreData = <S>(select: (s: StoreState) => S) => useStore(storeData, select)
 
 const fail = (e: unknown) => toast(typeof e === 'string' ? e : 'Something went wrong')
 
-async function loadFront() {
+export async function loadFront() {
   try {
     const front = await storeApi.front()
     storeData.set({ front, failed: false })
@@ -123,11 +125,13 @@ async function refreshAll(settingsChanged: boolean) {
 export async function loadGame(key: StoreKey): Promise<StoreGameDetail | null> {
   const have = storeData.get().details[key]
   if (have) return have
+  storeData.set({ gameFailed: null })
   try {
     const d = await storeApi.game(key)
     storeData.set((s) => ({ details: { ...s.details, [key]: d } }))
     return d
   } catch {
+    storeData.set({ gameFailed: key })
     return null
   }
 }

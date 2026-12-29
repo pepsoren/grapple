@@ -1,5 +1,6 @@
 import { useGames } from '../lib/games'
 import { useSettings } from '../lib/settings'
+import { useSession } from '../lib/session'
 import { openPalette, uiStore, useUi } from '../lib/ui'
 import { tether, useTether } from '../tether'
 import { openStore, storeHome } from '../lib/store-nav'
@@ -15,11 +16,13 @@ export function goHome(scroller: HTMLElement | null) {
   scroller?.scrollTo({ top: 0, behavior: 'smooth' })
 }
 
-export function goLibrary(scroller: HTMLElement | null) {
+export function goLibrary() {
   uiStore.set({ route: 'home', menu: false })
-  const lib = document.getElementById('lib')
-  // After the Home page is back in the DOM.
-  requestAnimationFrame(() => (scroller ?? document.querySelector('.app'))?.scrollTo({ top: (lib?.offsetTop ?? 600) - 70, behavior: 'smooth' }))
+  // Looked up once the Home page is back in the DOM.
+  requestAnimationFrame(() => {
+    const lib = document.getElementById('lib')
+    if (lib) document.querySelector('.app')?.scrollTo({ top: lib.offsetTop - 70, behavior: 'smooth' })
+  })
 }
 
 export function TopBar({ scroller }: { scroller: React.RefObject<HTMLDivElement | null> }) {
@@ -37,7 +40,7 @@ export function TopBar({ scroller }: { scroller: React.RefObject<HTMLDivElement 
     <header className={`bar glass${clear ? ' clear' : ''}`} data-tauri-drag-region>
       <span className="brand" data-tauri-drag-region><BrandMark size={30} /></span>
       <button className={`nav${home ? ' on' : ''}`} onClick={() => goHome(scroller.current)}>Home</button>
-      <button className={`nav${lib ? ' on' : ''}`} onClick={() => goLibrary(scroller.current)}>Library</button>
+      <button className={`nav${lib ? ' on' : ''}`} onClick={() => goLibrary()}>Library</button>
       <button className={`nav${route === 'collection' ? ' on' : ''}`} onClick={() => uiStore.set({ route: 'collection', menu: false })}>Collection</button>
       <button className={`nav${route === 'store' ? ' on' : ''}`} onClick={() => (route === 'store' ? storeHome() : openStore())}>Store</button>
       <button className="nav dim" title="Coming later" tabIndex={-1}>Stats</button>
@@ -66,13 +69,15 @@ export function FriendsJoin() {
   const route = useUi((s) => s.route)
   const nearTop = useUi((s) => s.nearTop)
   const onHome = useSettings((s) => s.friends_on_home)
+  // "Playing …" with its Stop sits in the same place.
+  const playing = useSession((s) => s.phase === 'playing')
   const g = t.signedIn && onHome ? tether.playingGroups(t)[0] : undefined
   if (!g) return null
   const mins = Math.max(1, Math.round((Date.now() / 1000 - g.since) / 60))
   const names = g.friends.map((f) => f.name)
   const who = names.length > 1 ? `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}` : names[0]
   return (
-    <div className={`join glass${route !== 'home' || !nearTop ? ' hide' : ''}`}>
+    <div className={`join glass${route !== 'home' || !nearTop || playing ? ' hide' : ''}`}>
       <span className="avs">{g.friends.slice(0, 3).map((f) => <Avatar key={f.id} f={f} />)}</span>
       <span><b>{who}</b> {names.length > 1 ? 'are' : 'is'} in {g.name} · {mins}m</span>
     </div>

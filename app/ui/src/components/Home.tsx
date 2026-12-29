@@ -1,18 +1,23 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ago, hm, hoursLong, storeLabel } from '../lib/format'
 import { byRecent, select, useGames } from '../lib/games'
+import { asButton } from '../lib/keys'
 import { play } from '../lib/session'
 import { openAddGame, openGameMenu, setDrawer, uiStore } from '../lib/ui'
-import type { Game, Store } from '../lib/types'
+import type { Game } from '../lib/types'
 import { tether, useTether } from '../tether'
 import { Avatar } from './Avatar'
 import { Cover, backdrop, url } from './Art'
 import { DotsIcon, PlayIcon, PlusIcon, TetherIcon } from './Icons'
 import { InviteButton } from './Invites'
 import { HomePicks } from './store/HomePicks'
-import { useSettings } from '../lib/settings'
+import { PlayButton } from './PlayButton'
+import { settingsStore, useSettings } from '../lib/settings'
 
 const SHELF = 10
+/** home.css: the selected tile's width, and the room at the row's sides. */
+const TILE_ON = 122
+const SIDE = 44
 
 /** Installed games, most recently played first: what Home shows. */
 export function useInstalled(): Game[] {
@@ -49,6 +54,8 @@ function HeroBg({ game }: { game: Game | undefined }) {
     img.onload = img.onerror = swap
     if (bd.url) img.src = bd.url
     else swap()
+    // Another game was picked before this picture came: it must not swap in any more.
+    return () => { img.onload = img.onerror = null }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bd.url])
   return (
@@ -106,7 +113,7 @@ function Hero({ game }: { game: Game | undefined }) {
           <span><b>{stats ? hm(stats.this_week_min) : '—'}</b><br />this week</span>
         </div>
         <div className="actions">
-          <button className="btn play" onClick={() => play(game.id)}><PlayIcon />Play</button>
+          <PlayButton g={game} />
           <InviteButton game={game.id} />
           <button className="btn ghost" title="Details (Tab)" onClick={() => setDrawer(!uiStore.get().drawer)}><DotsIcon /></button>
           {note && showFriends && <span className="friend-note"><TetherIcon className="accent" />{note}</span>}
@@ -134,14 +141,27 @@ function Shelf({ shelf, sel }: { shelf: Game[]; sel: string | null }) {
       if (u) new Image().src = u
     })
   }, [shelf])
+  // In a small window the row scrolls: the selected tile stays in sight (only sideways; the page does not move).
+  const row = useRef<HTMLDivElement>(null)
+  const seen = useRef(false)
+  useLayoutEffect(() => {
+    const r = row.current
+    const t = r?.querySelector<HTMLElement>('.tile.on')
+    if (!r || !t) return
+    const x = t.offsetLeft - r.offsetLeft
+    const left = Math.min(Math.max(r.scrollLeft, x + TILE_ON + SIDE - r.clientWidth), x - SIDE)
+    const smooth = seen.current && !settingsStore.get().reduce_motion
+    seen.current = true
+    if (left !== r.scrollLeft) r.scrollTo({ left, behavior: smooth ? 'smooth' : 'auto' })
+  }, [shelf, sel])
   return (
     <section className="shelf">
       <div className="h2">Jump back in</div>
-      <div className="row">
+      <div className="row" ref={row}>
         {shelf.map((g) => {
           const live = friends.signedIn && showFriends ? tether.friendsIn(friends, g.id) : []
           return (
-            <button key={g.id} data-game={g.id} className={`tile${g.id === sel ? ' on' : ''}`} onClick={() => select(g.id)} onContextMenu={(e) => openGameMenu(e, g.id)} title={g.name}>
+            <button key={g.id} data-game={g.id} aria-label={g.name} aria-current={g.id === sel} className={`tile${g.id === sel ? ' on' : ''}`} onClick={() => select(g.id)} onContextMenu={(e) => openGameMenu(e, g.id)} title={g.name}>
               <Cover g={g} />
               {g.store !== 'steam' && <span className="src">{storeLabel(g).toUpperCase()}</span>}
               {live.length > 0 && <span className="live">{live.map((f) => <Avatar key={f.id} f={f} />)}</span>}
@@ -154,16 +174,18 @@ function Shelf({ shelf, sel }: { shelf: Game[]; sel: string | null }) {
   )
 }
 
-type Filter = 'All' | Store
+/** Other: added by hand, or grapple's own. */
+type Filter = 'All' | 'steam' | 'epic' | 'other'
+const tabOf = (g: Game): Filter => (g.store === 'steam' || g.store === 'epic' ? g.store : 'other')
 
 function Library({ games, sel }: { games: Game[]; sel: string | null }) {
   const [filter, setFilter] = useState<Filter>('All')
   const lib = useGames((s) => s.library)
   const top = useGames((s) => (lib?.most_played ? s.games.find((g) => g.id === lib.most_played) : undefined))
-  const count = (s: Store) => games.filter((g) => g.store === s).length
-  const list = filter === 'All' ? games : games.filter((g) => g.store === filter)
+  const count = (f: Filter) => games.filter((g) => tabOf(g) === f).length
+  const list = filter === 'All' ? games : games.filter((g) => tabOf(g) === filter)
   const tabs: [Filter, string, number][] = [
-    ['All', 'All', games.length], ['steam', 'Steam', count('steam')], ['epic', 'Epic', count('epic')], ['manual', 'Other', count('manual')],
+    ['All', 'All', games.length], ['steam', 'Steam', count('steam')], ['epic', 'Epic', count('epic')], ['other', 'Other', count('other')],
   ]
   return (
     <section className="lib" id="lib">
@@ -180,18 +202,22 @@ function Library({ games, sel }: { games: Game[]; sel: string | null }) {
             key={g.id}
             data-game={g.id}
             className={`card${g.id === sel ? ' on' : ''}`}
+            aria-label={g.name}
+            aria-current={g.id === sel}
             onContextMenu={(e) => openGameMenu(e, g.id)}
-            onClick={() => {
+            {...asButton(() => {
               select(g.id)
               document.querySelector('.app')?.scrollTo({ top: 0, behavior: 'smooth' })
-            }}
+            })}
           >
             <div className="cv">
               <Cover g={g} lazy />
               {g.store !== 'steam' && <span className="src">{storeLabel(g).toUpperCase()}</span>}
               <div className="ov">
+                {/* For the mouse: with the keyboard, Enter on the selected card plays it. */}
                 <button
                   className="pb"
+                  tabIndex={-1}
                   title={`Play ${g.name}`}
                   onClick={(e) => {
                     e.stopPropagation()
@@ -207,7 +233,7 @@ function Library({ games, sel }: { games: Game[]; sel: string | null }) {
             <div className="sub">{g.playtime_min ? hoursLong(g.playtime_min) : 'Never played'} · {ago(g.last_played)}</div>
           </div>
         ))}
-        <div className="card add" onClick={openAddGame}>
+        <div className="card add" {...asButton(openAddGame)}>
           <div className="cv">
             <PlusIcon size={26} />
             Add any game
@@ -231,6 +257,8 @@ export function Home({ scroller }: { scroller: React.RefObject<HTMLDivElement | 
   const sel = useGames((s) => s.selected)
   const game = useGames((s) => s.games.find((g) => g.id === s.selected)) ?? installed[0]
   const raf = useRef(0)
+  // The page starts at the top, wherever it was left.
+  useLayoutEffect(() => uiStore.set({ scrolled: false, onLibrary: false, nearTop: true }), [])
   const onScroll = () => {
     if (raf.current) return
     raf.current = requestAnimationFrame(() => {

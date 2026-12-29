@@ -139,7 +139,7 @@ function Sheet({ g, tab }: { g: Game; tab: GameSheetTab }) {
   const [gs, setGs] = useState<GameSettings | null>(null)
   useEffect(() => { api.getGameSettings(g.id).then(setGs, () => setGs(null)) }, [g.id])
   useEffect(() => {
-    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); closeGameSheet() } }
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); closeGameSheet() } }
     document.addEventListener('keydown', key)
     return () => document.removeEventListener('keydown', key)
   }, [])
@@ -150,12 +150,12 @@ function Sheet({ g, tab }: { g: Game; tab: GameSheetTab }) {
     const cur = await api.getGameSettings(g.id).catch(() => gs)
     const next = { ...cur, ...patch }
     setGs(next)
-    api.setGameSettings(g.id, next).catch((e) => toast(String(e)))
+    api.setGameSettings(g.id, next).catch((e) => { setGs(cur); toast(String(e)) })
   }
   // Steam starts its own games: grapple controls neither their Proton nor GameMode / MangoHud.
   const tabs: [GameSheetTab, string][] = [
     ['general', 'General'],
-    ...(g.store !== 'manual' ? [['launch', 'Launch'] as [GameSheetTab, string]] : []),
+    ...(g.store === 'steam' || g.store === 'epic' ? [['launch', 'Launch'] as [GameSheetTab, string]] : []),
     ['controller', 'Controller'],
     ...(linux && g.store !== 'steam' ? [['linux', 'Linux'] as [GameSheetTab, string]] : []),
     ['files', 'Files'],
@@ -167,7 +167,7 @@ function Sheet({ g, tab }: { g: Game; tab: GameSheetTab }) {
       <div className="gs" role="dialog" aria-modal aria-label={`${g.name} settings`} onClick={(e) => e.stopPropagation()}>
         <div className="gs-art">
           {bd.url && <img src={bd.url} alt="" className={bd.blur ? 'blur' : undefined} />}
-          <div className="gs-ttl"><h3>{g.name}</h3><span className="gs-badge">{storeLabel(g)}</span></div>
+          <div className="gs-ttl"><h3>{g.name}</h3><span className="gs-badge">{storeLabel(g, true)}</span></div>
           <button className="gs-x" title="Close (Esc)" onClick={closeGameSheet}><CloseIcon /></button>
         </div>
         <div className="gs-tabs" role="tablist">

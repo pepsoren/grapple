@@ -22,27 +22,36 @@ export function byRecent(a: Game, b: Game): number {
   return (b.last_played ?? 0) - (a.last_played ?? 0) || a.sort_name.localeCompare(b.sort_name)
 }
 
+/** Games whose stats are up to date. The others keep showing their old numbers until the new ones are here. */
+const fresh = new Set<GameId>()
+
 export async function refreshGames() {
   const all = await api.listGames()
   const games = all.filter((g) => !g.hidden)
   const cur = gamesStore.get().selected
   const installed = games.filter((g) => g.installed).sort(byRecent)
+  // Any game may have a new session: its stats load again when it is shown (a new list re-runs loadStats there).
+  fresh.clear()
   gamesStore.set({
     games,
     all,
     loaded: true,
     selected: cur && games.some((g) => g.id === cur) ? cur : (installed[0]?.id ?? games[0]?.id ?? null),
   })
-  // Stats of the selected game may have changed (new session).
   const s = gamesStore.get().selected
-  if (s) void loadStats(s, true)
+  if (s) void loadStats(s)
   void api.libraryStats().then((library) => gamesStore.set({ library }))
 }
 
-export async function loadStats(id: GameId, force = false) {
-  if (!force && gamesStore.get().stats[id]) return
-  const st = await api.gameStats(id)
-  gamesStore.set((s) => ({ stats: { ...s.stats, [id]: st } }))
+export async function loadStats(id: GameId) {
+  if (fresh.has(id)) return
+  fresh.add(id)
+  try {
+    const st = await api.gameStats(id)
+    gamesStore.set((s) => ({ stats: { ...s.stats, [id]: st } }))
+  } catch {
+    fresh.delete(id)
+  }
 }
 
 export function select(id: GameId) {

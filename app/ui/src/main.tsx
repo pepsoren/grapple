@@ -44,7 +44,7 @@ void loadSettings().then(() => {
   else if (page === 'store') openStore()
   else if (page === 'library') {
     // After the library is on the page, so there is somewhere to scroll to.
-    const go = () => requestAnimationFrame(() => { if (uiStore.get().route === 'home') goLibrary(null) })
+    const go = () => requestAnimationFrame(() => { if (uiStore.get().route === 'home') goLibrary() })
     if (gamesStore.get().loaded) go()
     else {
       const off = gamesStore.subscribe(() => { if (gamesStore.get().loaded) { off(); go() } })

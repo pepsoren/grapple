@@ -71,6 +71,7 @@
   font-weight: 700;
   color: var(--text-muted);
   cursor: pointer;
+  border-radius: var(--radius-row);
 }
 .grp .ch {
   transition: transform var(--t-fast);
@@ -233,6 +234,7 @@
 }
 .mini {
   width: 108px;
+  border-radius: var(--radius-mini);
   cursor: pointer;
   flex: 0 0 auto;
 }

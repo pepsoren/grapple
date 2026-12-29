@@ -1,4 +1,4 @@
-// C · Install (mockups/07-downloads.html): art, the drives with their free space, the download size, "Runs with" for
+// C · Install (mockups/07-downloads.html): art, the drives with their free space, the space needed, "Runs with" for
 // Epic on Linux, Cancel / Install. Opened by every Install button (lib/library.ts installGame).
 import { useEffect, useState } from 'react'
 import type { InstallTarget } from '../../lib/download-types'
@@ -35,7 +35,12 @@ export function InstallSheet() {
   }, [plan])
   useEffect(() => {
     if (!sheet) return
-    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); closeSheet() } }
+    const key = (e: KeyboardEvent) => {
+      // An open "Runs with" list closes first.
+      if (e.key !== 'Escape' || document.querySelector('.dl-sheet .dl-menu')) return
+      e.stopPropagation()
+      closeSheet()
+    }
     document.addEventListener('keydown', key, true)
     return () => document.removeEventListener('keydown', key, true)
   }, [sheet])
@@ -57,7 +62,7 @@ export function InstallSheet() {
           {sheet.error && <div className="err">{sheet.error}</div>}
           {plan?.targets.map((t) => <Drive key={t.path} t={t} on={t.path === target} pick={() => t.enough && setTarget(t.path)} />)}
           {(plan?.sizeBytes != null || !plan) && !sheet.error && (
-            <div className="dl-row2"><span>Download size</span><span className="sub">{plan ? size(plan.sizeBytes) : 'Checking size'}</span></div>
+            <div className="dl-row2"><span>Space needed</span><span className="sub">{plan ? size(plan.sizeBytes) : 'Checking size'}</span></div>
           )}
           {plan?.protons && plan.protons.length > 0 && (
             <div className="dl-row2">

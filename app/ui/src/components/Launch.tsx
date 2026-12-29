@@ -28,7 +28,7 @@ export function LaunchCard() {
           {phase === 'failed' ? (
             <>
               <div className="msg">{message}</div>
-              <button className="btn play neutral" style={{ height: 36, fontSize: 14, padding: '0 16px' }} onClick={dismissFailure}>Close</button>
+              <button className="btn play neutral" style={{ height: 36, fontSize: 14, padding: '0 16px' }} autoFocus onClick={dismissFailure}>Close</button>
             </>
           ) : (
             <>

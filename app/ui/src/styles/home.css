@@ -124,7 +124,17 @@
   display: flex;
   gap: 12px;
   align-items: flex-end;
-  height: 184px;
+  /* Scrolls on its own when the window is too narrow. A scrolling row clips what sticks out of it, so it gets room for
+     the selected tile's ring and shadow; the negative margin keeps it in place, and that room lets the mouse through. */
+  height: calc(184px + 24px + 60px);
+  padding: 24px 44px 60px;
+  margin: -24px -44px -60px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  pointer-events: none;
+}
+.shelf .row > * {
+  pointer-events: auto;
 }
 .tile {
   width: 100px;
@@ -224,6 +234,7 @@
 .card {
   cursor: pointer;
   min-width: 0;
+  border-radius: var(--radius-tile);
 }
 .card .cv {
   position: relative;

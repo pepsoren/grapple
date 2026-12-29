@@ -4,7 +4,7 @@ import { buy, loadGame, toggleNotify, toggleWishlist, useStoreData } from '../..
 import { leadPrice, money, priceOn, storeName } from '../../lib/store-format'
 import { storeBack } from '../../lib/store-nav'
 import type { StoreGame, StoreKey, StoreKind } from '../../lib/store-types'
-import { Card, Cheaper, Heart, Img, Like, PriceTag, heroArt } from './parts'
+import { Card, Cheaper, Heart, Img, Like, PriceTag, Unreachable, heroArt } from './parts'
 
 function BuyRow({ g, store, primary }: { g: StoreGame; store: StoreKind; primary: boolean }) {
   const p = priceOn(g, store)
@@ -27,9 +27,17 @@ function BuyRow({ g, store, primary }: { g: StoreGame; store: StoreKind; primary
 
 export function GamePage({ gameKey }: { gameKey: StoreKey }) {
   const g = useStoreData((s) => s.details[gameKey])
+  const failed = useStoreData((s) => s.gameFailed === gameKey)
   const settings = useStoreData((s) => s.settings)
   useEffect(() => { void loadGame(gameKey) }, [gameKey, g])
-  if (!g) return <div className="st-ghero"><div className="st-gshade" /><div className="st-gtitle"><button className="st-crumb" onClick={storeBack}>‹ Store</button></div></div>
+  if (!g) {
+    return (
+      <>
+        <div className="st-ghero"><div className="st-gshade" /><div className="st-gtitle"><button className="st-crumb" onClick={storeBack}>‹ Store</button></div></div>
+        {failed && <Unreachable retry={() => void loadGame(gameKey)} />}
+      </>
+    )
+  }
   // A store row shows when it has a price, or is the game's own store, or (for a Steam game) is Epic: "No Epic price".
   const own: StoreKind = g.key.startsWith('epic:') ? 'epic' : 'steam'
   const stores = (['steam', 'epic'] as StoreKind[]).filter(
@@ -75,7 +83,7 @@ export function GamePage({ gameKey }: { gameKey: StoreKey }) {
           <button className="st-ghost wide" onClick={() => void toggleWishlist(g)}><Heart on={g.wishlisted} />{g.wishlisted ? 'On wishlist' : 'Add to wishlist'}</button>
           {g.wishlisted && (
             <div className="st-tell">
-              <button className={`tog${g.notifyOnSale ? ' on' : ''}`} role="switch" aria-checked={g.notifyOnSale} onClick={() => void toggleNotify(g)} />
+              <button className={`tog${g.notifyOnSale ? ' on' : ''}`} role="switch" aria-checked={g.notifyOnSale} aria-label="Tell me on sale" onClick={() => void toggleNotify(g)} />
               Tell me on sale
             </div>
           )}

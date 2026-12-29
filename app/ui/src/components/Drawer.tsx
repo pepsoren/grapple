@@ -3,13 +3,14 @@ import { ago, hm, storeLabel } from '../lib/format'
 import { loadStats, useGames } from '../lib/games'
 import { api } from '../lib/ipc'
 import { removeManual } from '../lib/library'
-import { play } from '../lib/session'
+import { useLinux } from '../lib/platform'
 import { openGameSheet, setDrawer, toast, useUi } from '../lib/ui'
 import type { ArtKind, Game } from '../lib/types'
 import { useTether } from '../tether'
 import { Bars } from './Home'
 import { backdrop, url } from './Art'
-import { CloseIcon, PlayIcon, TetherIcon } from './Icons'
+import { CloseIcon, TetherIcon } from './Icons'
+import { PlayButton } from './PlayButton'
 
 const ART: [ArtKind, string][] = [['cover', 'Cover'], ['hero', 'Background'], ['logo', 'Logo'], ['icon', 'Icon']]
 
@@ -43,10 +44,18 @@ function ArtPicker({ g }: { g: Game }) {
   )
 }
 
+const howItStarts = (linux: boolean): Record<Game['store'], string> => ({
+  epic: `Gets your Epic token itself and starts the game ${linux ? 'through Proton' : 'directly'}. No Epic or Heroic process at all.`,
+  steam: 'Steam starts hidden in the background (the game needs it for DRM and online), then the game runs straight away. You never see Steam.',
+  manual: 'grapple starts the program you chose directly. No launcher involved.',
+  grapple: 'grapple keeps this game up to date and starts it directly. No launcher involved.',
+})
+
 function Body({ g }: { g: Game }) {
+  const linux = useLinux()
   const stats = useGames((s) => s.stats[g.id])
   const note = useTether((s) => (s.signedIn ? s.notes[g.id] : undefined))
-  useEffect(() => { void loadStats(g.id) }, [g.id])
+  useEffect(() => { void loadStats(g.id) }, [g])
   const bd = backdrop(g)
   return (
     <>
@@ -57,7 +66,7 @@ function Body({ g }: { g: Game }) {
         <div className="name">{g.name}</div>
       </div>
       <div className="body">
-        <button className="btn play" onClick={() => play(g.id)}><PlayIcon />Play</button>
+        <PlayButton g={g} />
         <div className="grid2">
           <div className="stat"><span className="sub">Total</span><b>{hm(stats?.total_min ?? g.playtime_min)}</b></div>
           <div className="stat"><span className="sub">Last played</span><b>{ago(g.last_played)}</b></div>
@@ -71,11 +80,7 @@ function Body({ g }: { g: Game }) {
         <div className="how">
           <div className="t">How it launches</div>
           <div className="d">
-            {g.store === 'epic'
-              ? 'Gets your Epic token itself and starts the game through Proton. No Epic or Heroic process at all.'
-              : g.store === 'steam'
-                ? 'Steam starts hidden in the background (the game needs it for DRM and online), then the game runs straight away. You never see Steam.'
-                : 'grapple starts the program you chose directly. No launcher involved.'}
+            {howItStarts(linux)[g.store]}
           </div>
           <button className="btn ghost wide" onClick={() => openGameSheet(g.id)}>Game settings</button>
         </div>
@@ -84,7 +89,7 @@ function Body({ g }: { g: Game }) {
         {g.store === 'manual' && (
           <button className="btn ghost" title="Removes it from grapple only; the program itself is not touched" onClick={() => void removeManual(g)}>Remove from grapple</button>
         )}
-        <div className="sub">{storeLabel(g)}{g.size_bytes ? ` · ${(g.size_bytes / 1e9).toFixed(1)} GB` : ''}</div>
+        <div className="sub">{storeLabel(g, true)}{g.size_bytes ? ` · ${(g.size_bytes / 1e9).toFixed(1)} GB` : ''}</div>
       </div>
     </>
   )

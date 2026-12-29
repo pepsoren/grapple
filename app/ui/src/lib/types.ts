@@ -1,8 +1,9 @@
 // Mirrors crates/grapple-core/src/model.rs (serde output) plus the app's own DTOs.
 // Change both together; the lead owns the shapes.
 
-export type Store = 'steam' | 'epic' | 'manual'
-export type GameId = string // "steam:<appid>" | "epic:<app_name>" | "manual:<uuid>"
+/** grapple: a game grapple installs and updates itself. */
+export type Store = 'steam' | 'epic' | 'manual' | 'grapple'
+export type GameId = string // "steam:<appid>" | "epic:<app_name>" | "manual:<uuid>" | "grapple:<slug>"
 export type ArtKind = 'cover' | 'hero' | 'logo' | 'icon'
 
 export type GameStatus = { kind: 'update_queued' } | { kind: 'updating' } | { kind: 'running' }

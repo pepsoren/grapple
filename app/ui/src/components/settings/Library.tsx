@@ -9,7 +9,7 @@ import { openAddGame, toast } from '../../lib/ui'
 import { EpicMark, FolderIcon, SteamMark } from './icons'
 import { Btn, Dialog, Group, Match, Pane, Row, Seg, Switch, agoShort, bytes } from './kit'
 
-const STORE_NAME: Record<Store, string> = { steam: 'Steam', epic: 'Epic Games', manual: 'Other games' }
+const STORE_NAME: Record<Store, string> = { steam: 'Steam', epic: 'Epic Games', manual: 'Other games', grapple: 'Grapple Originals' }
 /** Under this much free space a folder's number turns amber. */
 const LOW_SPACE = 10e9
 

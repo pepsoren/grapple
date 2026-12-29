@@ -18,12 +18,12 @@ function Now({ item }: { item: DlItem }) {
       <div className="sh" />
       <div className="in">
         <div>
-          <div className="k"><StoreBadge store={item.store} />{item.state === 'error' ? <span className="err">{item.error}</span> : STATE_WORD[item.state]}</div>
+          <div className="k"><StoreBadge store={item.store} full />{item.state === 'error' ? <span className="err">{item.error}</span> : STATE_WORD[item.state]}</div>
           <div className="t">{item.name}</div>
         </div>
         <div className="ctl">
           {item.canPause && <button className="dl-btn dl-ghost dl-icon" title="Pause" onClick={() => void pauseItem(item.game)}><PauseIcon /></button>}
-          {paused && item.store === 'epic' && <button className="dl-btn dl-ghost dl-icon" title="Resume" onClick={() => void resumeItem(item.game)}><PlayIcon /></button>}
+          {paused && item.store !== 'steam' && <button className="dl-btn dl-ghost dl-icon" title="Resume" onClick={() => void resumeItem(item.game)}><PlayIcon /></button>}
           {item.canCancel && <button className="dl-btn dl-ghost dl-icon" title="Cancel" onClick={() => void cancelItem(item.game)}><CloseIcon size={18} /></button>}
         </div>
         <div className="dl-stats">
@@ -46,7 +46,7 @@ function Row({ item, update, bridge, drag }: {
   const word = item.state === 'error' ? <span className="err">{item.error}</span> : item.state !== 'queued' ? STATE_WORD[item.state] : null
   const sizeText = item.state === 'downloading' ? ofTotal(item.bytesDone, item.bytesTotal) : size(item.bytesTotal)
   // Steam rows can only be started with the bridge (Steam's own order otherwise).
-  const canStart = item.store === 'epic' || bridge
+  const canStart = item.store !== 'steam' || bridge
   return (
     <div
       className={`dl-qr${drag.id === item.game ? ' dragging' : ''}`}
@@ -120,7 +120,8 @@ export default function DownloadsPage() {
   const u = useDrag(updates)
   const bridge = snap?.steamBridge === 'on'
   const nothing = !snap?.active && !queued.length && !updates.length && !done.length
-  const totalQueued = queued.reduce((a, i) => a + (i.bytesTotal ?? 0), 0)
+  // Only once every size is known: a part of it would look like all of it.
+  const totalQueued = queued.every((i) => i.bytesTotal != null) ? size(queued.reduce((a, i) => a + (i.bytesTotal ?? 0), 0)) : null
   return (
     <div className="app dl-page">
       <div className="dl-ph">
@@ -133,7 +134,7 @@ export default function DownloadsPage() {
       {snap?.active && <Now item={snap.active} />}
       {queued.length > 0 && (
         <>
-          <div className="dl-h3">Up next<span className="r">{queued.length} {queued.length === 1 ? 'game' : 'games'} · {size(totalQueued)}</span></div>
+          <div className="dl-h3">Up next<span className="r">{queued.length} {queued.length === 1 ? 'game' : 'games'}{totalQueued && ` · ${totalQueued}`}</span></div>
           <div className="dl-q">{q.shown.map((i) => <Row key={i.game} item={i} bridge={bridge} drag={q.drag} />)}</div>
         </>
       )}
@@ -144,7 +145,7 @@ export default function DownloadsPage() {
             {settings && (
               <span className="r dl-tg">
                 Only while I'm not playing
-                <button className={`tog${settings.updateOnlyWhenIdle ? ' on' : ''}`} role="switch" aria-checked={settings.updateOnlyWhenIdle} onClick={() => void updateDownloadSettings({ updateOnlyWhenIdle: !settings.updateOnlyWhenIdle })} />
+                <button className={`tog${settings.updateOnlyWhenIdle ? ' on' : ''}`} role="switch" aria-checked={settings.updateOnlyWhenIdle} aria-label="Only while I'm not playing" onClick={() => void updateDownloadSettings({ updateOnlyWhenIdle: !settings.updateOnlyWhenIdle })} />
               </span>
             )}
           </div>

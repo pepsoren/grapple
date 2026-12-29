@@ -2,6 +2,7 @@
 import { installGame as openInstallSheet } from './downloads'
 import { refreshGames, select } from './games'
 import { api } from './ipc'
+import { play } from './session'
 import { toast, setDrawer } from './ui'
 import type { Game, ManualDraft } from './types'
 
@@ -9,6 +10,16 @@ import type { Game, ManualDraft } from './types'
 export function installGame(g: Game) {
   if (g.store === 'manual') return
   openInstallSheet(g)
+}
+
+/** A program added by hand has no store to install it from: Play says what is wrong with it. */
+export const canPlay = (g: Game) => g.installed || g.store === 'manual'
+
+/** The big button on a game, and Enter: play it, or install it first. */
+export function playOrInstall(g: Game) {
+  if (!canPlay(g)) return installGame(g)
+  select(g.id)
+  play(g.id)
 }
 
 /** Add a program by hand. Resolves with an error text, or null after selecting the new game. */

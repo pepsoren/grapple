@@ -2,6 +2,7 @@ import { api } from './ipc'
 import { createStore, useStore } from './store'
 import { applyLayout, applyTheme } from './theme'
 import type { Settings } from './types'
+import { toast } from './ui'
 
 export const defaultSettings: Settings = {
   autostart: false, keep_steam_ready: false, update_runtime: true, show_in_tether: true, accent: 'green', look: 'default',
@@ -20,15 +21,22 @@ export async function loadSettings() {
   applyLayout(s.ui_scale, s.reduce_motion)
 }
 
+function show(patch: Partial<Settings>) {
+  settingsStore.set(patch)
+  const s = settingsStore.get()
+  if (patch.accent || patch.look) applyTheme(s.accent, s.look)
+  if (patch.ui_scale !== undefined || patch.reduce_motion !== undefined) applyLayout(s.ui_scale, s.reduce_motion)
+}
+
 export async function updateSettings(patch: Partial<Settings>) {
-  const next = { ...settingsStore.get(), ...patch }
-  settingsStore.set(next)
-  if (patch.accent || patch.look) applyTheme(next.accent, next.look)
-  if (patch.ui_scale !== undefined || patch.reduce_motion !== undefined) applyLayout(next.ui_scale, next.reduce_motion)
+  const before = settingsStore.get()
+  show(patch)
   try {
-    settingsStore.set({ ...defaultSettings, ...(await api.setSettings(next)) })
-  } catch {
-    settingsStore.set(settingsStore.get())
+    settingsStore.set({ ...defaultSettings, ...(await api.setSettings(settingsStore.get())) })
+  } catch (e) {
+    // Not saved: only what this call changed goes back.
+    show(Object.fromEntries(Object.keys(patch).map((k) => [k, before[k as keyof Settings]])))
+    toast(String(e))
   }
 }
 

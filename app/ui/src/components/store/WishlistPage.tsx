@@ -59,7 +59,7 @@ export function WishlistPage() {
                 : d > 0 ? <span className="st-badge sale">-{d}%</span>
                   : <span className="st-badge">Full price</span>}
               <div className="st-tell" onClick={(e) => e.stopPropagation()}>
-                <button className={`tog${g.notifyOnSale ? ' on' : ''}`} role="switch" aria-checked={g.notifyOnSale} onClick={() => void toggleNotify(g)} />
+                <button className={`tog${g.notifyOnSale ? ' on' : ''}`} role="switch" aria-checked={g.notifyOnSale} aria-label="Tell me on sale" onClick={() => void toggleNotify(g)} />
                 Tell me on sale
               </div>
               <button

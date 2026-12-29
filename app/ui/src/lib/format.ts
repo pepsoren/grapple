@@ -1,4 +1,4 @@
-import type { Game } from './types'
+import type { Game, Store } from './types'
 
 /** "16h 16m", "4h 10m", "262h" (round hours from 100h), "" for 0. Mirrors the mockup's `hrsLong`/`hrs`. */
 export function hoursLong(min: number): string {
@@ -25,15 +25,20 @@ export function hm(min: number): string {
 const DAY = 86400
 export const nowSec = () => Math.floor(Date.now() / 1000)
 
-/** "Today", "Yesterday", "Tuesday", "Oct 5", "Never". */
+/** The calendar day, counted: last night is yesterday, however few hours ago. */
+const dayOf = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / (DAY * 1000)
+/** The year, only when it is not this one. */
+const yearOf = (d: Date) => (d.getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' as const })
+
+/** "Today", "Yesterday", "Tuesday", "5 Oct", "5 Oct 2024", "Never". */
 export function ago(t: number | null | undefined): string {
   if (!t) return 'Never'
-  const d = Math.floor((nowSec() - t) / DAY)
+  const date = new Date(t * 1000)
+  const d = dayOf(new Date()) - dayOf(date)
   if (d < 1) return 'Today'
   if (d < 2) return 'Yesterday'
-  const date = new Date(t * 1000)
   if (d < 7) return date.toLocaleDateString('en-GB', { weekday: 'long' })
-  return date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })
+  return date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...yearOf(date) })
 }
 
 /** The Recent timeline buckets of the Collection overview. */
@@ -42,7 +47,8 @@ export function bucket(t: number): string {
   if (d < 7) return 'This week'
   if (d < 14) return 'Last week'
   if (d < 31) return '2 weeks ago'
-  return new Date(t * 1000).toLocaleDateString('en-GB', { month: 'long' })
+  const date = new Date(t * 1000)
+  return date.toLocaleDateString('en-GB', { month: 'long', ...yearOf(date) })
 }
 
 export function clock(totalSec: number): string {
@@ -53,8 +59,10 @@ export function clock(totalSec: number): string {
   return `${h}:${String(m).padStart(2, '0')}:${String(x).padStart(2, '0')}`
 }
 
-export function storeLabel(g: Game): string {
-  return g.store === 'epic' ? 'Epic' : g.store === 'steam' ? 'Steam' : 'Other'
+const STORE_LABEL: Record<Store, string> = { steam: 'Steam', epic: 'Epic', manual: 'Other', grapple: 'Grapple' }
+/** The store's name; `full` where there is room. */
+export function storeLabel(g: { store: Store }, full = false): string {
+  return full && g.store === 'grapple' ? 'Grapple Original' : STORE_LABEL[g.store]
 }
 
 export function launchSteps(g: Game): string[] {

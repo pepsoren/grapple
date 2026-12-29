@@ -1,6 +1,6 @@
 // The pieces every Settings section is built from (mockups/08-settings.html): groups, cards, rows, switches,
 // segmented controls and pills. Rows know their label, so "Find a setting" can leave out the ones that do not match.
-import { createContext, useContext, useEffect, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useId, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { CloseIcon } from '../Icons'
 import { Pop } from '../store/Pop'
@@ -39,6 +39,9 @@ export function Group({ title, os, children, className = '' }: { title?: string;
   )
 }
 
+/** The id of the row's label: what a switch in it is called. */
+const RowLabel = createContext<string | undefined>(undefined)
+
 export function Row({ label, sub, children, sub1, keywords, mono }: {
   label: ReactNode
   sub?: ReactNode
@@ -51,26 +54,29 @@ export function Row({ label, sub, children, sub1, keywords, mono }: {
   mono?: boolean
 }) {
   const q = useContext(FindQuery)
+  const id = useId()
   const text = `${typeof label === 'string' ? label : ''} ${typeof sub === 'string' ? sub : ''} ${keywords ?? ''}`
   if (!matches(text, q)) return null
   return (
     <div className={`set-row${sub1 ? ' sub1' : ''}`}>
       <div className="l">
-        <b>{label}</b>
+        <b id={id}>{label}</b>
         {sub && <span className={mono ? 'set-mono' : undefined}>{sub}</span>}
       </div>
-      {children !== undefined && <div className="r">{children}</div>}
+      {children !== undefined && <div className="r"><RowLabel.Provider value={id}>{children}</RowLabel.Provider></div>}
     </div>
   )
 }
 
 export function Switch({ on, onChange, disabled, label }: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean; label?: string }) {
-  return <button className={`tog${on ? ' on' : ''}`} role="switch" aria-checked={on} aria-label={label} disabled={disabled} onClick={() => onChange(!on)} />
+  const row = useContext(RowLabel)
+  return <button className={`tog${on ? ' on' : ''}`} role="switch" aria-checked={on} aria-label={label} aria-labelledby={label ? undefined : row} disabled={disabled} onClick={() => onChange(!on)} />
 }
 
 export function Seg<T extends string | number>({ value, options, onChange }: { value: T; options: [T, string][]; onChange: (v: T) => void }) {
+  const row = useContext(RowLabel)
   return (
-    <div className="set-seg" role="radiogroup">
+    <div className="set-seg" role="radiogroup" aria-labelledby={row}>
       {options.map(([v, label]) => (
         <button key={String(v)} role="radio" aria-checked={v === value} className={v === value ? 'on' : ''} onClick={() => onChange(v)}>{label}</button>
       ))}
