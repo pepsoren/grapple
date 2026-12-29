@@ -45,6 +45,8 @@ pub struct GatewayOptions {
     /// How long to wait after INVALID_SESSION before identifying again (1 to 5 s in the contract).
     pub invalid_session_delay: Duration,
     pub connect_timeout: Duration,
+    /// How long to wait before trying again when only the person can fix it ([`TetherEvent::Blocked`]).
+    pub blocked_delay: Duration,
 }
 
 impl Default for GatewayOptions {
@@ -54,21 +56,26 @@ impl Default for GatewayOptions {
             backoff_max: Duration::from_secs(60),
             invalid_session_delay: Duration::from_secs(2),
             connect_timeout: Duration::from_secs(15),
+            blocked_delay: Duration::from_secs(180),
         }
     }
 }
 
-/// The game as it goes on the wire.
+/// The game as it goes on the wire, but for its start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WireGame {
     name: String,
+    /// On this computer's clock.
     start: i64,
     image: Option<String>,
 }
 
 impl WireGame {
-    fn activity(&self) -> Value {
-        let mut a = json!({ "name": self.name, "type": 0, "timestamps": { "start": self.start } });
+    /// `now`: this computer's time; `ahead`: how far tether's clock is ahead of it.
+    fn activity(&self, now: i64, ahead: i64) -> Value {
+        // tether refuses a start in the future (beyond a minute) or more than 7 days ago.
+        let start = self.start.min(now).max(now - 7 * 24 * 3600 * 1000 + 60_000) + ahead;
+        let mut a = json!({ "name": self.name, "type": 0, "timestamps": { "start": start } });
         if let Some(image) = &self.image {
             a["assets"] = json!({ "large_image": image });
         }
@@ -117,6 +124,7 @@ impl GatewayHandle {
         let image = match game.art {
             GameArt::None => None,
             GameArt::Steam(id) => Some(format!("steam:{id}")),
+            GameArt::Icon(sha) => Some(format!("icon:{sha}")),
             GameArt::IconPng(png) => match self.api.ensure_icon(&png).await {
                 Ok(sha) => Some(format!("icon:{sha}")),
                 Err(err @ (Error::SignedOut | Error::NotSignedIn)) => return Err(err),
@@ -126,12 +134,7 @@ impl GatewayHandle {
                 }
             },
         };
-        // tether refuses a start in the future (beyond a minute) or more than 7 days ago.
-        let start = game
-            .started_at_ms
-            .min(now_ms())
-            .max(now_ms() - 7 * 24 * 3600 * 1000 + 60_000);
-        Ok(WireGame { name, start, image })
+        Ok(WireGame { name, start: game.started_at_ms, image })
     }
 
     /// Every event from now on.
@@ -223,6 +226,8 @@ enum Outcome {
     Reconnect,
     /// tether refused the token (4004): refresh, then identify.
     AuthFailed(Secret),
+    /// Only the person can fix it: say so, wait, try again.
+    Blocked(String),
     Fatal(String),
 }
 
@@ -300,6 +305,13 @@ impl Runner {
             match self.session(&url, &token).await {
                 Outcome::Shutdown => return,
                 Outcome::Fatal(why) => return self.emit(TetherEvent::Fatal(why)),
+                Outcome::Blocked(why) => {
+                    self.resume = None;
+                    self.emit(TetherEvent::Blocked(why));
+                    if !self.idle(self.options.blocked_delay).await {
+                        return;
+                    }
+                }
                 Outcome::Reconnect => {
                     self.emit(TetherEvent::Disconnected);
                     if !self.wait_backoff().await {
@@ -464,7 +476,7 @@ impl Runner {
                                     self.published = None;
                                     ready = true;
                                     self.backoff = Duration::ZERO;
-                                    if let Some(frame) = self.game_frame() {
+                                    if let Some(frame) = self.game_frame(false) {
                                         send!(frame);
                                     }
                                 }
@@ -472,8 +484,8 @@ impl Runner {
                                     ready = true;
                                     self.backoff = Duration::ZERO;
                                     self.emit(TetherEvent::Resumed);
-                                    // The game may have changed while the connection was down.
-                                    if let Some(frame) = self.game_frame() {
+                                    // The last change may have gone into the dead connection: say it again.
+                                    if let Some(frame) = self.game_frame(true) {
                                         send!(frame);
                                     }
                                 }
@@ -517,7 +529,7 @@ impl Runner {
                     Some(Command::SetGame(g)) => {
                         self.game = g;
                         if ready
-                            && let Some(frame) = self.game_frame() {
+                            && let Some(frame) = self.game_frame(false) {
                                 send!(frame);
                             }
                     }
@@ -526,14 +538,14 @@ impl Runner {
         }
     }
 
-    /// Op 3 to bring tether's session in line with the wanted game, if they differ.
-    fn game_frame(&mut self) -> Option<Value> {
-        if !self.game_allowed || self.game == self.published {
+    /// Op 3 to bring tether's session in line with the wanted game, if they differ (or `anyway`).
+    fn game_frame(&mut self, anyway: bool) -> Option<Value> {
+        if !self.game_allowed || (self.game == self.published && !anyway) {
             return None;
         }
         self.published = self.game.clone();
         let activities = match &self.game {
-            Some(g) => json!([g.activity()]),
+            Some(g) => json!([g.activity(now_ms(), self.api.clock_ahead_ms())]),
             None => json!([]),
         };
         Some(json!({ "op": OP_PRESENCE_UPDATE, "d": { "activities": activities } }))
@@ -542,7 +554,7 @@ impl Runner {
     fn closed(&mut self, code: Option<u16>, token: &Secret) -> Outcome {
         match code {
             Some(4004) => Outcome::AuthFailed(token.clone()),
-            Some(4100) => Outcome::Fatal("The tether account must confirm its email first.".into()),
+            Some(4100) => Outcome::Blocked("Confirm your email in tether first.".into()),
             Some(4101) => {
                 Outcome::Fatal("tether refused something Grapple is not allowed to do.".into())
             }
@@ -562,9 +574,7 @@ impl Runner {
             .as_str()
             .unwrap_or_default()
             .to_string();
-        self.resume = (!session_id.is_empty()
-            && (url.starts_with("ws://") || url.starts_with("wss://")))
-        .then_some(Resume { session_id, url });
+        self.resume = (!session_id.is_empty() && self.api.config().gateway_ok(&url)).then_some(Resume { session_id, url });
         self.game_allowed = d["scopes"]
             .as_array()
             .is_none_or(|s| s.iter().any(|v| v.as_str() == Some("presence.game")));
@@ -746,14 +756,18 @@ mod tests {
             image: Some("icon:ab".into()),
         };
         assert_eq!(
-            g.activity(),
+            g.activity(10, 0),
             json!({ "name": "X", "type": 0, "timestamps": { "start": 7 }, "assets": { "large_image": "icon:ab" } })
         );
+        // On tether's clock, never in the future, and never too long ago.
+        let start = |now: i64, ahead: i64| g.activity(now, ahead)["timestamps"]["start"].as_i64().unwrap();
+        assert_eq!((start(10, -5), start(10, 900), start(3, 100)), (2, 907, 103));
+        assert_eq!(start(8 * 24 * 3600 * 1000, 0), 24 * 3600 * 1000 + 60_000);
         let plain = WireGame {
             name: "X".into(),
             start: 7,
             image: None,
         };
-        assert!(plain.activity().get("assets").is_none());
+        assert!(plain.activity(10, 0).get("assets").is_none());
     }
 }

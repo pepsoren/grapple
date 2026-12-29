@@ -39,6 +39,8 @@ pub enum GameArt {
     Steam(u32),
     /// A PNG (at most 64 KB) for an Epic or manual game: uploaded once, then `icon:<sha256>`.
     IconPng(Vec<u8>),
+    /// A PNG tether already has, by the id [`crate::Api::ensure_icon`] gave.
+    Icon(String),
 }
 
 /// The game Josh is playing, as Grapple publishes it.
@@ -160,8 +162,10 @@ pub enum TetherEvent {
     /// The sign-in is gone (revoked in tether, or lapsed). The task has stopped; the tokens are
     /// already forgotten.
     SignedOut,
-    /// Something that retrying cannot fix (e.g. the account must confirm its email). The task
-    /// has stopped.
+    /// Something only the person can fix (the account must confirm its email). The task tries again
+    /// every few minutes.
+    Blocked(String),
+    /// Something that retrying cannot fix. The task has stopped.
     Fatal(String),
     /// `GAME_INVITE_CREATE`: an invite sent by Josh (from any computer) or to him.
     InviteCreated(GameInvite),

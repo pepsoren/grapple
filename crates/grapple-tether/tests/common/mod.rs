@@ -75,6 +75,15 @@ pub struct FakeState {
     /// How many more invites may be sent before 429 (`None`: no limit).
     pub sends_left: Option<usize>,
     pub invites_from: String,
+    /// How far the `Date` of every answer is ahead of the real time.
+    pub clock_ahead_ms: i64,
+    /// `GET /users/@me`: refuse with a 500, or never answer.
+    pub me_fails: bool,
+    pub me_hangs: bool,
+    /// The game picture routes never answer.
+    pub icons_hang: bool,
+    /// The invite routes answer 503, to everyone.
+    pub invites_down: bool,
 }
 
 pub type Shared = Arc<Mutex<FakeState>>;
@@ -117,6 +126,7 @@ impl Fake {
             .route("/api/v1/users/@me/game-invites/{id}/{action}", post(invite_action))
             .route("/api/v1/users/@me/game-invite-settings", get(get_invite_settings).put(put_invite_settings))
             .route("/gateway", get(gateway))
+            .layer(axum::middleware::from_fn_with_state(state.clone(), dated))
             .with_state((state.clone(), addr));
         tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
@@ -178,6 +188,32 @@ impl Fake {
 }
 
 type St = (Shared, SocketAddr);
+
+/// Tell the time by the fake's own clock.
+async fn dated(AxState(state): AxState<Shared>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut res = next.run(req).await;
+    let ahead = state.lock().unwrap().clock_ahead_ms;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 + ahead;
+    res.headers_mut().insert("date", http_date(now / 1000).parse().unwrap());
+    res
+}
+
+fn http_date(secs: i64) -> String {
+    let (mut left, mut year, t) = (secs.div_euclid(86_400), 1970, secs.rem_euclid(86_400));
+    let leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    while left >= 365 + leap(year) as i64 {
+        left -= 365 + leap(year) as i64;
+        year += 1;
+    }
+    let days = [31, 28 + leap(year) as i64, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let mut month = 0;
+    while left >= days[month] {
+        left -= days[month];
+        month += 1;
+    }
+    let name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][month];
+    format!("Mon, {:02} {name} {year} {:02}:{:02}:{:02} GMT", left + 1, t / 3600, t / 60 % 60, t % 60)
+}
 
 async fn gateway_info(AxState((_, addr)): AxState<St>) -> Json<Value> {
     Json(json!({ "url": format!("ws://{addr}/gateway") }))
@@ -320,6 +356,16 @@ fn bearer_ok(state: &Shared, headers: &HeaderMap) -> bool {
 }
 
 async fn me(AxState((state, _)): AxState<St>, headers: HeaderMap) -> Response {
+    let (fails, hangs) = {
+        let s = state.lock().unwrap();
+        (s.me_fails, s.me_hangs)
+    };
+    if fails {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if hangs {
+        std::future::pending::<()>().await;
+    }
     if !bearer_ok(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -334,6 +380,9 @@ async fn head_icon(
 ) -> StatusCode {
     if !bearer_ok(&state, &headers) {
         return StatusCode::UNAUTHORIZED;
+    }
+    if state.lock().unwrap().icons_hang {
+        std::future::pending::<()>().await;
     }
     if state.lock().unwrap().icons.contains(&sha) {
         StatusCode::OK
@@ -389,6 +438,9 @@ fn invite_json(id: &str, sender: &str, recipient: &str, game: Value, state: &str
 
 /// The invite routes' gate: a valid app token, a tether that has invites, and the `invites` scope.
 fn invite_gate(state: &Shared, headers: &HeaderMap) -> Result<(), Response> {
+    if state.lock().unwrap().invites_down {
+        return Err(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
     if !state.lock().unwrap().invites_supported {
         return Err(api_error(StatusCode::NOT_FOUND, 0, "404: Not Found"));
     }
@@ -676,6 +728,8 @@ pub struct FakeBrowser {
     pub deny: bool,
     /// First come back with a wrong `state` (the listener must ignore it), then the right one.
     pub wrong_state_first: bool,
+    /// Open a connection and leave it empty, as browsers do, before the real answer.
+    pub empty_connection_first: bool,
     /// Do nothing at all (the listener should time out).
     pub silent: bool,
     pub opened: Arc<Mutex<Vec<String>>>,
@@ -687,6 +741,7 @@ impl FakeBrowser {
             origin,
             deny: false,
             wrong_state_first: false,
+            empty_connection_first: false,
             silent: false,
             opened: Arc::default(),
         }
@@ -708,9 +763,14 @@ impl Browser for FakeBrowser {
             q.insert("deny".into(), "1".into());
         }
         let origin = self.origin.clone();
-        let wrong_first = self.wrong_state_first;
+        let (wrong_first, empty_first) = (self.wrong_state_first, self.empty_connection_first);
         tokio::spawn(async move {
             let http = reqwest::Client::new();
+            let mut _empty = None;
+            if empty_first {
+                let back = url::Url::parse(&q["redirect_uri"]).unwrap();
+                _empty = Some(tokio::net::TcpStream::connect(("127.0.0.1", back.port().unwrap())).await.unwrap());
+            }
             if wrong_first {
                 let mut bad = q.clone();
                 bad.insert("override_state".into(), "not-the-state-grapple-made".into());

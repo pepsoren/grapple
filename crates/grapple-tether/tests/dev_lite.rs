@@ -102,7 +102,8 @@ async fn grapple_for(origin: &str, login: &str, password: &str) -> Tether {
             session,
         })
         .await
-        .unwrap();
+        .unwrap()
+        .expect("tether says who it is");
     assert_eq!(me.username, login);
     tether
 }

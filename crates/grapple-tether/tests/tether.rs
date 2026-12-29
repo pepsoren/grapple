@@ -7,10 +7,11 @@ mod common;
 use common::{Fake, FakeBrowser, ServerCmd};
 use grapple_tether::{
     Error, GameActivity, GameImage, GatewayHandle, GatewayOptions, InviteGame, InviteJoin, InviteState, InvitesFrom,
-    MemoryStore, Status, Tether, TetherConfig, TetherEvent,
+    MemoryStore, Status, StoredTokens, Tether, TetherConfig, TetherEvent, TokenStore,
 };
 use serde_json::json;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::broadcast;
 
@@ -20,6 +21,7 @@ fn options() -> GatewayOptions {
         backoff_max: Duration::from_millis(100),
         invalid_session_delay: Duration::from_millis(20),
         connect_timeout: Duration::from_secs(3),
+        blocked_delay: Duration::from_millis(50),
     }
 }
 
@@ -75,7 +77,7 @@ async fn signs_in_through_the_browser_and_keeps_the_tokens() {
     let (fake, tether, store) = setup().await;
     assert!(!tether.is_signed_in().await.unwrap());
     let browser = FakeBrowser::new(fake.origin());
-    let me = tether.sign_in(&browser).await.unwrap();
+    let me = tether.sign_in(&browser).await.unwrap().unwrap();
     assert_eq!(me.username, "josh");
     assert_eq!(me.display_name(), "Josh");
     assert!(tether.is_signed_in().await.unwrap());
@@ -116,7 +118,7 @@ async fn an_answer_with_the_wrong_state_is_ignored() {
     let (fake, tether, _store) = setup().await;
     let mut browser = FakeBrowser::new(fake.origin());
     browser.wrong_state_first = true;
-    let me = tether.sign_in(&browser).await.unwrap();
+    let me = tether.sign_in(&browser).await.unwrap().unwrap();
     assert_eq!(me.id, "100");
     // Only the right one was traded.
     assert_eq!(fake.with(|s| s.token_grants.len()), 1);
@@ -183,20 +185,15 @@ async fn refreshes_before_the_access_token_runs_out() {
         .await
         .unwrap();
     let before = store.peek().unwrap();
-    // sign_in's own GET /users/@me already refreshed (the token was close to running out).
-    assert_eq!(
-        fake.with(|s| s.token_grants.clone()),
-        ["authorization_code", "refresh_token"]
-    );
     fake.with(|s| s.expires_in = 604_800);
     tether.api().me().await.unwrap();
     let after = store.peek().unwrap();
     assert_ne!(before.refresh_token, after.refresh_token);
-    assert_eq!(fake.with(|s| s.token_grants.len()), 3);
+    assert_eq!(fake.with(|s| s.token_grants.clone()), ["authorization_code", "refresh_token"]);
     tether.api().me().await.unwrap();
     assert_eq!(
         fake.with(|s| s.token_grants.len()),
-        3,
+        2,
         "a fresh token is not refreshed again"
     );
 }
@@ -567,6 +564,178 @@ async fn signing_in_again_revokes_the_old_sign_in() {
     assert_ne!(store.peek().unwrap().refresh_token, old);
 }
 
+/// A keyring that can be locked.
+#[derive(Default)]
+struct Keyring {
+    inner: MemoryStore,
+    no_load: AtomicBool,
+    no_save: AtomicBool,
+}
+
+impl TokenStore for Keyring {
+    fn load(&self) -> Result<Option<StoredTokens>, Error> {
+        if self.no_load.load(Ordering::SeqCst) { Err(Error::Keyring("locked".into())) } else { self.inner.load() }
+    }
+    fn save(&self, tokens: &StoredTokens) -> Result<(), Error> {
+        if self.no_save.load(Ordering::SeqCst) { Err(Error::Keyring("locked".into())) } else { self.inner.save(tokens) }
+    }
+    fn clear(&self) -> Result<(), Error> {
+        self.inner.clear()
+    }
+}
+
+async fn with_keyring() -> (Fake, Tether, Arc<Keyring>) {
+    let fake = Fake::start().await;
+    let ring = Arc::new(Keyring::default());
+    let tether = Tether::new(TetherConfig::new(&fake.origin()).unwrap(), ring.clone()).unwrap();
+    (fake, tether, ring)
+}
+
+/// The access token stops working; the refresh token still does.
+fn access_ends(fake: &Fake) {
+    fake.with(|s| s.access.values_mut().for_each(|v| *v = false));
+}
+
+#[tokio::test]
+async fn a_refreshed_sign_in_outlives_a_keyring_that_cannot_save() {
+    let (fake, tether, ring) = with_keyring().await;
+    tether.sign_in(&FakeBrowser::new(fake.origin())).await.unwrap();
+    let first = ring.inner.peek().unwrap();
+    ring.no_save.store(true, Ordering::SeqCst);
+    access_ends(&fake);
+    tether.api().me().await.expect("the new pair is used although it is not saved");
+    assert_eq!(ring.inner.peek().unwrap(), first);
+    // The next refresh uses the new refresh token: tether ends a sign-in that shows it a used one.
+    access_ends(&fake);
+    tether.api().me().await.expect("still signed in");
+
+    ring.no_save.store(false, Ordering::SeqCst);
+    for _ in 0..500 {
+        if ring.inner.peek().unwrap() != first {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let saved = ring.inner.peek().unwrap();
+    assert!(fake.with(|s| s.refresh[saved.refresh_token.expose()]), "the pair in use is saved once the keyring works");
+}
+
+#[tokio::test]
+async fn a_late_save_never_brings_back_a_signed_out_sign_in() {
+    let (fake, tether, ring) = with_keyring().await;
+    tether.sign_in(&FakeBrowser::new(fake.origin())).await.unwrap();
+    ring.no_save.store(true, Ordering::SeqCst);
+    access_ends(&fake);
+    tether.api().me().await.unwrap();
+    tether.sign_out(None).await.unwrap();
+    ring.no_save.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1300)).await; // past the first try to save again
+    assert!(ring.inner.peek().is_none());
+}
+
+#[tokio::test]
+async fn a_keyring_that_does_not_open_is_found_before_the_browser() {
+    let (fake, tether, ring) = with_keyring().await;
+    ring.no_load.store(true, Ordering::SeqCst);
+    let browser = FakeBrowser::new(fake.origin());
+    assert!(matches!(tether.sign_in(&browser).await, Err(Error::Keyring(_))));
+    assert!(browser.opened.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_sign_in_that_cannot_be_kept_is_ended_at_tether_and_the_old_one_stays() {
+    let (fake, tether, ring) = with_keyring().await;
+    tether.sign_in(&FakeBrowser::new(fake.origin())).await.unwrap();
+    let old = ring.inner.peek().unwrap().refresh_token;
+    ring.no_save.store(true, Ordering::SeqCst);
+    assert!(matches!(tether.sign_in(&FakeBrowser::new(fake.origin())).await, Err(Error::Keyring(_))));
+    let revoked = fake.with(|s| s.revoked.clone());
+    assert_eq!(revoked.len(), 1);
+    assert_ne!(revoked[0], old.expose());
+    tether.api().me().await.expect("the old sign-in still works");
+}
+
+#[tokio::test]
+async fn a_sign_in_works_even_when_tether_does_not_say_who_it_is() {
+    let (fake, tether, store) = setup().await;
+    fake.with(|s| s.me_fails = true);
+    assert_eq!(tether.sign_in(&FakeBrowser::new(fake.origin())).await.unwrap(), None);
+    assert!(store.peek().is_some());
+}
+
+#[tokio::test]
+async fn a_cancelled_sign_in_leaves_nothing_behind() {
+    // While the browser is open.
+    let (fake, tether, store) = setup().await;
+    let mut silent = FakeBrowser::new(fake.origin());
+    silent.silent = true;
+    let soon = tokio::time::sleep(Duration::from_millis(100));
+    assert!(matches!(tether.sign_in_or_cancel(&silent, soon).await, Err(Error::Cancelled)));
+    // After the person said yes: tether has a sign-in by now, and must drop it.
+    fake.with(|s| s.me_hangs = true);
+    let traded = fake.until("the code is traded", |s| s.token_grants.len() == 1);
+    assert!(matches!(tether.sign_in_or_cancel(&FakeBrowser::new(fake.origin()), traded).await, Err(Error::Cancelled)));
+    assert!(store.peek().is_none());
+    assert_eq!(fake.with(|s| (s.revoked.len(), s.refresh.values().filter(|v| **v).count())), (1, 0));
+}
+
+#[tokio::test]
+async fn an_empty_connection_does_not_hold_up_the_answer() {
+    let (fake, tether, _store) = setup().await;
+    let mut browser = FakeBrowser::new(fake.origin());
+    browser.empty_connection_first = true;
+    let signed_in = tokio::time::timeout(Duration::from_secs(5), tether.sign_in(&browser)).await;
+    signed_in.expect("not after the empty one's ten seconds").unwrap();
+}
+
+#[tokio::test]
+async fn a_resumed_session_always_hears_the_game_again() {
+    let (fake, tether, _store) = signed_in().await;
+    let (gw, mut rx, _) = connected(&tether).await;
+    gw.set_game(Some(GameActivity::plain("Celeste", 1_760_000_000_000))).await.unwrap();
+    fake.until("op 3", |s| s.op3.len() == 1).await;
+    // What was sent last may never have arrived: only sending it again is sure.
+    fake.cmd(ServerCmd::Drop);
+    next_event(&mut rx, |e| matches!(e, TetherEvent::Resumed)).await;
+    fake.until("the game again", |s| s.op3.len() == 2).await;
+    assert_eq!(fake.with(|s| s.op3[1]["activities"][0]["name"].clone()), "Celeste");
+    gw.set_game(None).await.unwrap();
+    fake.until("no game", |s| s.op3.len() == 3).await;
+    fake.cmd(ServerCmd::Drop);
+    next_event(&mut rx, |e| matches!(e, TetherEvent::Resumed)).await;
+    fake.until("no game, again", |s| s.op3.len() == 4).await;
+    assert_eq!(fake.with(|s| s.op3[3].clone()), json!({ "activities": [] }));
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_game_starts_by_tethers_clock() {
+    let (fake, tether, _store) = signed_in().await;
+    assert_eq!(tether.api().clock_ahead_ms(), 0, "clocks that agree change nothing");
+    let behind = 10 * 60_000; // this computer is ten minutes fast
+    fake.with(|s| s.clock_ahead_ms = -behind);
+    let (gw, _rx, _) = connected(&tether).await;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    for _ in 0..2 {
+        gw.set_game(Some(GameActivity::plain("Celeste", now))).await.unwrap(); // the same twice is sent once
+    }
+    gw.set_game(None).await.unwrap();
+    fake.until("op 3", |s| s.op3.len() == 2).await;
+    let start = fake.with(|s| s.op3[0]["activities"][0]["timestamps"]["start"].as_i64().unwrap());
+    assert!((start - (now - behind)).abs() < 3_000, "off by {}", start - (now - behind));
+    gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_email_is_said_and_tried_again() {
+    let (fake, tether, _store) = signed_in().await;
+    let (gw, mut rx, _) = connected(&tether).await;
+    fake.cmd(ServerCmd::Close(4100));
+    next_event(&mut rx, |e| matches!(e, TetherEvent::Blocked(_))).await;
+    next_event(&mut rx, |e| matches!(e, TetherEvent::Ready { .. })).await;
+    gw.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------------------------- invites
 
 const OPEN: &str = "2099-01-01T00:00:00.000Z";
@@ -586,17 +755,27 @@ async fn sign_in_asks_for_invites_only_when_tether_has_them() {
     });
     tether.sign_in(&FakeBrowser::new(fake.origin())).await.unwrap();
     assert_eq!(fake.with(|s| s.asked_scopes.clone()), ["identify presence.game friends.read"]);
-    assert!(!tether.api().invites_supported().await);
+    assert!(!tether.api().invites_supported().await.unwrap());
     assert!(!store.peek().unwrap().scopes.contains(&"invites".to_string()));
     // Once tether has them, signing in again asks for them (the "Allow invites" re-consent).
     fake.with(|s| {
         s.invites_supported = true;
         s.scopes = vec!["identify", "presence.game", "friends.read", "invites"];
     });
-    assert!(tether.api().invites_supported().await);
+    assert!(tether.api().invites_supported().await.unwrap());
     tether.sign_in(&FakeBrowser::new(fake.origin())).await.unwrap();
     assert_eq!(fake.with(|s| s.asked_scopes[1].clone()), "identify presence.game friends.read invites");
     assert!(tether.scopes().await.unwrap().contains(&"invites".to_string()));
+}
+
+/// No answer is not "no invites": a sign-in without them would have to be made again.
+#[tokio::test]
+async fn sign_in_waits_for_an_answer_about_invites() {
+    let (fake, tether, _store) = setup().await;
+    fake.with(|s| s.invites_down = true);
+    let browser = FakeBrowser::new(fake.origin());
+    assert!(matches!(tether.sign_in(&browser).await, Err(Error::Unreachable(_))));
+    assert!(browser.opened.lock().unwrap().is_empty());
 }
 
 /// A sign-in made before invites existed has no `invites`: tether answers 403 50001, which is

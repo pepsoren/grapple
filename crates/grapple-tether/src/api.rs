@@ -4,22 +4,31 @@ use crate::config::TetherConfig;
 use crate::error::{Error, Result};
 use crate::invites::{
     AcceptedInvite, GameInvite, INVITE_EXPIRES_MAX_SECS, INVITE_EXPIRES_MIN_SECS, InviteGame, InviteJoin, InvitesFrom,
-    valid_snowflake,
+    parse_http_date_ms, valid_snowflake,
 };
 use crate::model::{GameImage, TetherUser};
-use crate::tokens::TokenManager;
+use crate::secret::Secret;
+use crate::tokens::{TokenManager, now_ms};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
 
 /// Largest icon tether takes.
 pub const ICON_MAX_BYTES: usize = 64 * 1024;
+
+/// A clock difference smaller than this changes nothing: the header only has whole seconds, and the way there
+/// takes time. tether forgives a minute.
+const CLOCK_SLACK_MS: i64 = 5_000;
 
 pub struct Api {
     config: TetherConfig,
     http: reqwest::Client,
     tokens: Arc<TokenManager>,
+    /// See [`Api::clock_ahead_ms`].
+    clock_ahead: AtomicI64,
 }
 
 #[derive(Deserialize)]
@@ -44,6 +53,7 @@ impl Api {
             config,
             http,
             tokens,
+            clock_ahead: AtomicI64::new(0),
         }
     }
 
@@ -56,6 +66,28 @@ impl Api {
         &self.http
     }
 
+    /// How far tether's clock is ahead of this computer's, in milliseconds (0 when they agree to a few
+    /// seconds, or before tether's first answer). This computer's time plus this is tether's time.
+    pub fn clock_ahead_ms(&self) -> i64 {
+        self.clock_ahead.load(Ordering::Relaxed)
+    }
+
+    /// Read tether's clock off an answer to a request sent at `asked`.
+    fn note_clock(&self, res: &reqwest::Response, asked: i64) {
+        let now = now_ms();
+        // A copy kept on the way has an old date, and a slow answer says too little.
+        if res.headers().contains_key("age") || !(0..10_000).contains(&(now - asked)) {
+            return;
+        }
+        let date = res.headers().get("date").and_then(|v| v.to_str().ok()).and_then(parse_http_date_ms);
+        if let Some(date) = date {
+            let ahead = date + 500 - (asked + now) / 2;
+            if (ahead - self.clock_ahead_ms()).abs() >= CLOCK_SLACK_MS {
+                self.clock_ahead.store(ahead, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Send with the app token; on a 401, refresh once and try again.
     async fn send(
         &self,
@@ -63,7 +95,9 @@ impl Api {
     ) -> Result<reqwest::Response> {
         let mut token = self.tokens.access_token().await?;
         for attempt in 0..2 {
+            let asked = now_ms();
             let res = build(&self.http).bearer_auth(token.expose()).send().await?;
+            self.note_clock(&res, asked);
             if res.status() != reqwest::StatusCode::UNAUTHORIZED || attempt == 1 {
                 if res.status() == reqwest::StatusCode::UNAUTHORIZED {
                     self.tokens.forget().await?;
@@ -78,15 +112,15 @@ impl Api {
 
     /// Where the gateway is (no token needed).
     pub async fn gateway_url(&self) -> Result<String> {
+        let asked = now_ms();
         let res = self.http.get(self.config.api("/gateway")).send().await?;
+        self.note_clock(&res, asked);
         if !res.status().is_success() {
             return Err(Error::Status(res.status().as_u16()));
         }
         let info: GatewayInfo = res.json().await?;
-        if !(info.url.starts_with("wss://") || info.url.starts_with("ws://")) {
-            return Err(Error::Protocol(
-                "the gateway address is not a WebSocket address".into(),
-            ));
+        if !self.config.gateway_ok(&info.url) {
+            return Err(Error::Protocol("the gateway address is not a safe WebSocket address".into()));
         }
         Ok(info.url)
     }
@@ -98,6 +132,13 @@ impl Api {
             return Err(Error::Status(res.status().as_u16()));
         }
         Ok(res.json().await?)
+    }
+
+    /// Who a new sign-in belongs to, asked with its own token before it is kept. `None` when tether does not say
+    /// within a few seconds: the first READY says it too.
+    pub(crate) async fn me_with(&self, token: &Secret) -> Option<TetherUser> {
+        let req = self.http.get(self.config.api("/users/@me")).bearer_auth(token.expose()).timeout(Duration::from_secs(5));
+        req.send().await.ok()?.error_for_status().ok()?.json().await.ok()
     }
 
     /// The friends list (`friends.read`).
@@ -170,15 +211,15 @@ impl Api {
     // ---- game invites (contract section 7; every route needs the `invites` scope)
 
     /// Does this tether have game invites? One GET of an invite route with no token: a tether with
-    /// them answers 401, an older one 404 (and refuses a sign-in that asks for `invites`).
-    pub async fn invites_supported(&self) -> bool {
-        let answer = self
-            .http
-            .get(self.config.api("/users/@me/game-invite-settings"))
-            .timeout(std::time::Duration::from_secs(8))
-            .send()
-            .await;
-        matches!(answer.map(|r| r.status().as_u16()), Ok(s) if !matches!(s, 404 | 405 | 410 | 501))
+    /// them answers 401, an older one 404 (and refuses a sign-in that asks for `invites`). `Err`: no usable
+    /// answer, so nobody knows.
+    pub async fn invites_supported(&self) -> Result<bool> {
+        let req = self.http.get(self.config.api("/users/@me/game-invite-settings")).timeout(Duration::from_secs(8));
+        match req.send().await?.status().as_u16() {
+            404 | 405 | 410 | 501 => Ok(false),
+            s @ 500.. => Err(Error::Status(s)),
+            _ => Ok(true),
+        }
     }
 
     /// A refused answer as the contract's error (never with a token or a `join` payload in it).

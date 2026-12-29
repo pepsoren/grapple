@@ -6,6 +6,9 @@ pub enum Error {
     InvalidInstance(String),
     #[error("sign-in was cancelled in the browser")]
     Denied,
+    /// Stopped from here ([`crate::Tether::sign_in_or_cancel`]); nothing was kept.
+    #[error("sign-in was cancelled")]
+    Cancelled,
     #[error("sign-in timed out (nobody answered in the browser)")]
     Timeout,
     #[error("not signed in to tether")]
@@ -25,6 +28,9 @@ pub enum Error {
     Gateway(String),
     #[error("keyring: {0}")]
     Keyring(String),
+    /// The keyring is there but locked (the person closed its unlock window).
+    #[error("keyring: {0}")]
+    KeyringLocked(String),
     #[error("could not open the browser: {0}")]
     Browser(String),
     #[error("avatar: {0}")]

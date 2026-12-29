@@ -35,7 +35,10 @@ pub struct KeyringStore {
 
 fn keyring_error(err: keyring::Error) -> Error {
     // keyring's messages name the service and user, never the secret.
-    Error::Keyring(err.to_string())
+    match err {
+        keyring::Error::NoStorageAccess(_) => Error::KeyringLocked(err.to_string()),
+        err => Error::Keyring(err.to_string()),
+    }
 }
 
 impl KeyringStore {

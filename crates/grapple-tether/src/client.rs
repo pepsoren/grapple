@@ -6,6 +6,7 @@ use crate::error::{Error, Result};
 use crate::gateway::{self, GatewayHandle, GatewayOptions};
 use crate::model::TetherUser;
 use crate::oauth::{self, Browser, Loopback, SIGN_IN_TIMEOUT};
+use crate::secret::Secret;
 use crate::store::{KeyringStore, TokenStore};
 use crate::tokens::TokenManager;
 use std::sync::Arc;
@@ -17,6 +18,13 @@ pub struct Tether {
     tokens: Arc<TokenManager>,
     api: Arc<Api>,
     sign_in_timeout: Duration,
+}
+
+/// What the browser brought back, and what trading it for tokens takes.
+struct Answer {
+    code: Secret,
+    redirect_uri: String,
+    verifier: Secret,
 }
 
 impl Tether {
@@ -72,20 +80,63 @@ impl Tether {
 
     /// "Sign in with tether": opens the browser at tether's authorize page and waits for the
     /// answer on `http://127.0.0.1:<free port>/callback`. On success the tokens are in the store.
-    /// First checks that this tether can sign apps in at all, so the browser never opens onto a
-    /// "not found" page: [`Error::AppsUnsupported`] or [`Error::Unreachable`] instead.
+    /// First checks that the store works and that this tether can sign apps in at all, so the browser never
+    /// opens for nothing: [`Error::Keyring`], [`Error::AppsUnsupported`] or [`Error::Unreachable`] instead.
     /// Asks for `invites` only when this tether has game invites (an older one refuses the scope).
     /// Signing in again is also how a sign-in without `invites` allows them ("Allow invites").
-    pub async fn sign_in(&self, browser: &dyn Browser) -> Result<TetherUser> {
+    /// `None`: signed in, but tether has not said who it is yet (the first READY does).
+    pub async fn sign_in(&self, browser: &dyn Browser) -> Result<Option<TetherUser>> {
+        self.sign_in_or_cancel(browser, std::future::pending()).await
+    }
+
+    /// [`Tether::sign_in`], ended with [`Error::Cancelled`] when `cancel` completes. Then nothing is kept, here or
+    /// at tether, and a sign-in from before stays. Let it run to its end: dropping it halfway can leave a
+    /// sign-in behind.
+    pub async fn sign_in_or_cancel(&self, browser: &dyn Browser, cancel: impl Future<Output = ()>) -> Result<Option<TetherUser>> {
+        let mut cancel = std::pin::pin!(cancel);
+        let answer = tokio::select! {
+            biased;
+            _ = &mut cancel => return Err(Error::Cancelled),
+            r = self.ask_in_browser(browser) => r?,
+        };
+        let new = oauth::exchange_code(&self.http, &self.config, &answer.code, &answer.redirect_uri, &answer.verifier).await?;
+        let refresh = new.refresh_token.clone();
+        // Asked before the tokens are kept: from there on it is a sign-in, whatever the network does.
+        let kept = tokio::select! {
+            biased;
+            _ = &mut cancel => Err(Error::Cancelled),
+            me = self.api.me_with(&new.access_token) => Ok(me),
+        };
+        let kept = match kept {
+            Ok(me) => self.tokens.set(new).await.map(|old| (me, old)),
+            Err(e) => Err(e),
+        };
+        // Signing in again replaces the old sign-in, and one that is not kept is of no use: tell tether to drop
+        // it (best effort).
+        let (unused, result) = match kept {
+            Ok((me, old)) => (old.map(|o| o.refresh_token), Ok(me)),
+            Err(e) => (Some(refresh), Err(e)),
+        };
+        if let Some(token) = unused {
+            let _ = oauth::revoke(&self.http, &self.config, &token).await;
+        }
+        result
+    }
+
+    /// The part of a sign-in before anything exists at tether: the checks, and the person's answer.
+    async fn ask_in_browser(&self, browser: &dyn Browser) -> Result<Answer> {
+        self.tokens.is_signed_in().await?;
+        let unreachable = || {
+            let host = self.config.origin().split_once("://").map_or(self.config.origin(), |(_, h)| h);
+            Error::Unreachable(host.to_string())
+        };
         match crate::probe::probe(&self.http, &self.config).await {
             crate::probe::Probe::Ok => {}
             crate::probe::Probe::Unsupported => return Err(Error::AppsUnsupported),
-            crate::probe::Probe::Unreachable => {
-                let host = self.config.origin().split_once("://").map_or(self.config.origin(), |(_, h)| h);
-                return Err(Error::Unreachable(host.to_string()));
-            }
+            crate::probe::Probe::Unreachable => return Err(unreachable()),
         }
-        let scopes = if self.api.invites_supported().await { oauth::SCOPES } else { oauth::SCOPES_WITHOUT_INVITES };
+        let invites = self.api.invites_supported().await.map_err(|_| unreachable())?;
+        let scopes = if invites { oauth::SCOPES } else { oauth::SCOPES_WITHOUT_INVITES };
         let loopback = Loopback::bind().await?;
         let redirect_uri = loopback.redirect_uri();
         let state = oauth::random_b64(32);
@@ -100,19 +151,7 @@ impl Tether {
         browser.open(&url)?;
         drop(url);
         let code = loopback.wait(&state, self.sign_in_timeout).await?;
-        let tokens = oauth::exchange_code(
-            &self.http,
-            &self.config,
-            &code,
-            &redirect_uri,
-            &pkce.verifier,
-        )
-        .await?;
-        // Signing in again replaces the old sign-in: tell tether to drop it (best effort).
-        if let Some(old) = self.tokens.set(tokens).await? {
-            let _ = oauth::revoke(&self.http, &self.config, &old.refresh_token).await;
-        }
-        self.api.me().await
+        Ok(Answer { code, redirect_uri, verifier: pkce.verifier })
     }
 
     /// Start the gateway task (needs a sign-in; without one it reports `SignedOut` and stops).

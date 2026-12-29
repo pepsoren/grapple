@@ -79,6 +79,16 @@ impl TetherConfig {
         format!("{}/api/v1{}", self.origin, path)
     }
 
+    /// May the token go to this gateway address? Encrypted always; plain `ws` only when tether itself is on
+    /// plain http, and only to a host plain http is fine for.
+    pub(crate) fn gateway_ok(&self, address: &str) -> bool {
+        Url::parse(address).is_ok_and(|u| match u.scheme() {
+            "wss" => true,
+            "ws" => self.origin.starts_with("http://") && u.host().is_some_and(|h| plain_http_ok(&h)),
+            _ => false,
+        })
+    }
+
     /// The keyring entry's user name: one entry per instance.
     pub fn keyring_user(&self) -> String {
         format!("tether:{}", self.origin)
@@ -105,6 +115,18 @@ mod tests {
         assert!(TetherConfig::new("http://127.0.0.1:3001").is_ok());
         assert!(TetherConfig::new("http://100.101.102.103:5173").is_ok());
         assert!(TetherConfig::new("http://box.tail1234.ts.net").is_ok());
+    }
+
+    #[test]
+    fn an_https_tether_never_gets_the_token_over_plain_ws() {
+        let https = TetherConfig::new("https://tether.example").unwrap();
+        assert!(https.gateway_ok("wss://tether.example/gateway"));
+        for bad in ["ws://tether.example/gateway", "ws://127.0.0.1/gateway", "https://tether.example/gateway", ""] {
+            assert!(!https.gateway_ok(bad), "{bad}");
+        }
+        let local = TetherConfig::new("http://localhost:5173").unwrap();
+        assert!(local.gateway_ok("ws://127.0.0.1:3001/gateway") && local.gateway_ok("wss://tether.example/gateway"));
+        assert!(!local.gateway_ok("ws://tether.example/gateway"));
     }
 
     #[test]

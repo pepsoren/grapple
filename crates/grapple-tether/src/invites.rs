@@ -227,6 +227,15 @@ pub fn parse_iso_ms(s: &str) -> Option<i64> {
     Some((days_from_civil(y, mo, da) * 86_400 + h * 3600 + mi * 60 + se) * 1000 + ms)
 }
 
+/// Milliseconds since the Unix epoch from an HTTP `Date` header (`Tue, 29 Dec 2026 10:00:00 GMT`).
+pub(crate) fn parse_http_date_ms(s: &str) -> Option<i64> {
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    let [_, day, month, year, time, "GMT"] = parts[..] else { return None };
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let month = names.iter().position(|m| *m == month)? + 1;
+    parse_iso_ms(&format!("{year}-{month}-{day}T{time}Z"))
+}
+
 /// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's algorithm).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -264,6 +273,15 @@ mod tests {
         assert_eq!(parse_iso_ms("2000-02-29T12:00:00+00:00"), Some(951_825_600_000));
         for bad in ["", "yesterday", "2026-11-25", "2026-11-25T18:15:00", "2026-13-01T00:00:00Z", "2026-11-25T18:15:00+02:00", "2026-11-25T18:15:00.x1Z"] {
             assert_eq!(parse_iso_ms(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_http_dates() {
+        assert_eq!(parse_http_date_ms("Wed, 25 Nov 2026 18:15:00 GMT"), Some(1_795_630_500_000));
+        assert_eq!(parse_http_date_ms("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        for bad in ["", "Wed, 25 Nov 2026 18:15:00", "Wed, 25 Foo 2026 18:15:00 GMT", "2026-11-25T18:15:00Z"] {
+            assert_eq!(parse_http_date_ms(bad), None, "{bad}");
         }
     }
 

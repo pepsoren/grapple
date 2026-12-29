@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 use url::Url;
 
@@ -103,6 +104,9 @@ pub struct Loopback {
     port: u16,
 }
 
+/// How many connections are read at once; more wait their turn.
+const CONNECTIONS_MAX: usize = 32;
+
 const PAGE_OK: &str = "You are signed in to Grapple with tether. You can close this tab.";
 const PAGE_DENIED: &str = "Grapple was not signed in. You can close this tab.";
 
@@ -138,25 +142,29 @@ impl Loopback {
     }
 
     /// Wait for the browser to bring back a code for `state` (or the person's "Cancel").
+    /// Browsers open connections early and leave them empty, so each one is read on its own.
     pub async fn wait(self, state: &Secret, timeout: Duration) -> Result<Secret> {
         let deadline = Instant::now() + timeout;
+        let mut open = JoinSet::new();
         loop {
-            let accepted = tokio::time::timeout_at(deadline, self.listener.accept()).await;
-            let (stream, _) = match accepted {
-                Err(_) => return Err(Error::Timeout),
-                Ok(r) => r?,
-            };
-            match tokio::time::timeout(Duration::from_secs(10), handle(stream, state)).await {
-                Ok(Ok(Callback::Code(code))) => return Ok(code),
-                Ok(Ok(Callback::Denied)) => return Err(Error::Denied),
-                // A broken or slow connection is not the end of the sign-in.
-                _ => continue,
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => return Err(Error::Timeout),
+                accepted = self.listener.accept(), if open.len() < CONNECTIONS_MAX => {
+                    let (stream, _) = accepted?;
+                    open.spawn(tokio::time::timeout(Duration::from_secs(10), handle(stream, state.clone())));
+                }
+                Some(done) = open.join_next() => match done {
+                    Ok(Ok(Ok(Callback::Code(code)))) => return Ok(code),
+                    Ok(Ok(Ok(Callback::Denied))) => return Err(Error::Denied),
+                    // A broken or slow connection is not the end of the sign-in.
+                    _ => {}
+                },
             }
         }
     }
 }
 
-async fn handle(mut stream: TcpStream, state: &Secret) -> Result<Callback> {
+async fn handle(mut stream: TcpStream, state: Secret) -> Result<Callback> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
