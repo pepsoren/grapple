@@ -152,7 +152,7 @@ export async function invoke(cmd: string, args: Record<string, unknown> = {}): P
     case 'platform': {
       // ?os=windows shows what Windows gets.
       const os = new URLSearchParams(location.search).get('os') ?? 'linux'
-      return { os, version: '0.1.0', window_buttons: os === 'windows' }
+      return { os, version: '0.2.0', window_buttons: os === 'windows' }
     }
     case 'hide_main': return
     case 'library_info': {
