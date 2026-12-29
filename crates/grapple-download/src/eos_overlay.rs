@@ -10,6 +10,7 @@ use crate::error::{Error, Result};
 use crate::legendary::EpicMeta;
 use grapple_launch::plan::Secret;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The overlay's ids in Epic's catalog (it is an app in Epic's own namespace).
 pub const APP_NAME: &str = "98bc04bc842e4906993fd6d6644ffb8d";
@@ -46,8 +47,9 @@ fn meta() -> EpicMeta {
     }
 }
 
-/// Install the overlay into `dir`, or update it to Epic's current build. Returns the build installed.
-pub async fn install(cfg: &EngineConfig, epic: &EpicClient, token: &Secret, dir: &Path, legendary_dir: &Path) -> Result<String> {
+/// Install the overlay into `dir`, or update it to Epic's current build. Returns the build installed. Paused, it ends
+/// with an error and goes on from there the next time.
+pub async fn install(cfg: &EngineConfig, epic: &EpicClient, token: &Secret, dir: &Path, legendary_dir: &Path, control: Arc<Control>) -> Result<String> {
     let loc = epic.manifest_location(token, NAMESPACE, CATALOG_ITEM, APP_NAME).await?;
     if installed_version(dir).as_deref() == Some(loc.build_version.as_str()) {
         return Ok(loc.build_version);
@@ -55,13 +57,14 @@ pub async fn install(cfg: &EngineConfig, epic: &EpicClient, token: &Secret, dir:
     let bytes = epic.manifest(&loc).await?;
     let build = Build::new(bytes, loc.base_urls)?;
     let (new, old) = (sibling(dir, "new"), sibling(dir, "old"));
+    let begun = engine::saved(&new).is_some_and(|(j, _)| j.build_version == loc.build_version);
     for p in [&new, &old] {
-        if p.exists() {
+        if p.exists() && !(begun && p == &new) {
             std::fs::remove_dir_all(p).map_err(|e| Error::file(p, e))?;
         }
     }
     let job = Job { kind: Kind::Install, meta: meta(), install_path: new.clone(), legendary_dir: legendary_dir.to_path_buf(), register: false };
-    let version = match engine::run(cfg, &job, Some(build), Control::new(), Progress::new()).await? {
+    let version = match engine::run(cfg, &job, Some(build), control, Progress::new()).await? {
         Outcome::Done { version, .. } => version,
         other => return Err(Error::Invalid(format!("the overlay download stopped ({other:?})"))),
     };

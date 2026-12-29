@@ -299,7 +299,7 @@ async fn servers_that_do_not_do_as_asked() {
     *w.server.fault.lock().unwrap() = Fault::None;
     let list = w.list().await;
     w.server.files.lock().unwrap().retain(|n, _| !n.ends_with(".pack"));
-    assert!(matches!(w.engine.install(&w.game, &list, &w.dir(), &Control::new(), &Progress::new()).await, Err(Error::Network(_))));
+    assert!(matches!(w.engine.install(&w.game, &list, &w.dir(), &Control::new(), &Progress::new()).await, Err(Error::Gone(_))));
 }
 
 #[tokio::test]

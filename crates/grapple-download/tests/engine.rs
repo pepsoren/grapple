@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use grapple_download::engine::{self, Build, Control, EngineConfig, Job, Kind, Outcome, Progress};
+use grapple_download::engine::{self, Build, Control, EngineConfig, Job, Kind, Outcome, Phase, Progress};
 use grapple_download::epic::{EpicClient, TokenSource};
 use grapple_download::fsutil::Space;
 use grapple_download::legendary::{self, EpicMeta};
@@ -44,7 +44,8 @@ fn spec(version: &str, seed: u32, files: Vec<TestFile>) -> GameSpec {
 fn cfg() -> EngineConfig {
     let mut c = EngineConfig::new(reqwest::Client::new());
     c.retry_backoff = vec![Duration::from_millis(5), Duration::from_millis(10), Duration::from_millis(20)];
-    c.flush_every = Duration::from_millis(20);
+    // Each flush syncs every file it wrote to.
+    c.flush_every = Duration::from_millis(100);
     c.connections = 4;
     c.free_space = Arc::new(|_| Ok(Space { free: 500 * 1024 * 1024 * 1024, total: 1 << 40 }));
     c.reserve = 1 << 30;
@@ -272,7 +273,7 @@ async fn cancel_cleans_up() {
     });
     assert_eq!(engine::run(&c, &j, Some(b), control, Progress::new()).await.unwrap(), Outcome::Paused);
     assert!(j.install_path.exists());
-    engine::discard_blocking(&j.install_path, Kind::Install);
+    engine::discard_blocking(&j.install_path, Kind::Install, "Sugar", &w.legendary);
     assert!(!j.install_path.exists());
 }
 
@@ -285,7 +286,7 @@ async fn a_folder_that_is_not_empty_is_refused() {
     std::fs::create_dir_all(&j.install_path).unwrap();
     std::fs::write(j.install_path.join("mine.txt"), b"keep me").unwrap();
     assert!(engine::run(&cfg(), &j, Some(b), Control::new(), Progress::new()).await.is_err());
-    engine::discard_blocking(&j.install_path, Kind::Install);
+    engine::discard_blocking(&j.install_path, Kind::Install, "Sugar", &w.legendary);
     assert_eq!(std::fs::read(j.install_path.join("mine.txt")).unwrap(), b"keep me", "never deleted");
 }
 
@@ -527,14 +528,14 @@ async fn eos_overlay_installs_updates_and_is_not_a_game() {
     let token = w.auth.token().await.unwrap();
     let dir = w.games.join("eos-overlay");
 
-    assert_eq!(eos_overlay::install(&cfg(), &client, &token, &dir, &w.legendary).await.unwrap(), "1.0");
+    assert_eq!(eos_overlay::install(&cfg(), &client, &token, &dir, &w.legendary, Control::new()).await.unwrap(), "1.0");
     assert_eq!(eos_overlay::installed_version(&dir).as_deref(), Some("1.0"));
     assert_installed(&dir, &files);
     assert!(legendary::installed_entry(&w.legendary, APP_NAME).unwrap().is_none(), "the overlay is not added to legendary's games");
 
     // Same build: nothing is downloaded again.
     let before = w.epic.requests().len();
-    assert_eq!(eos_overlay::install(&cfg(), &client, &token, &dir, &w.legendary).await.unwrap(), "1.0");
+    assert_eq!(eos_overlay::install(&cfg(), &client, &token, &dir, &w.legendary, Control::new()).await.unwrap(), "1.0");
     assert_eq!(w.epic.requests().len(), before);
 
     // A new build replaces the whole folder.
@@ -542,8 +543,335 @@ async fn eos_overlay_installs_updates_and_is_not_a_game() {
     let mut s2 = spec("2.0", 2, files2.clone());
     s2.app_name = APP_NAME.into();
     w.epic.add(APP_NAME, build(&s2));
-    assert_eq!(eos_overlay::install(&cfg(), &client, &token, &dir, &w.legendary).await.unwrap(), "2.0");
+    assert_eq!(eos_overlay::install(&cfg(), &client, &token, &dir, &w.legendary, Control::new()).await.unwrap(), "2.0");
     assert_installed(&dir, &files2);
     assert!(!dir.join("EOSOverlayRenderer-Win64-Shipping.exe").exists(), "files of the old build are gone");
     assert!(!w.games.join("eos-overlay.new").exists() && !w.games.join("eos-overlay.old").exists());
+}
+
+// ---------------------------------------------------------------------------------------------- what stays, what goes
+
+async fn install(w: &World, version: &str, seed: u32, files: Vec<TestFile>) -> Job {
+    w.epic.add("Sugar", build(&spec(version, seed, files)));
+    let j = job(w, Kind::Install);
+    let b = fetch_build(w, "Sugar").await;
+    assert!(matches!(engine::run(&cfg(), &j, Some(b), Control::new(), Progress::new()).await.unwrap(), Outcome::Done { .. }));
+    j
+}
+
+/// Start an install of `files` and pause it part way.
+async fn half_installed(w: &World, files: Vec<TestFile>) -> Job {
+    w.epic.add("Sugar", build(&spec("1", 1, files)));
+    let j = job(w, Kind::Install);
+    let b = fetch_build(w, "Sugar").await;
+    let (control, p) = (Control::new(), Progress::new());
+    let (c2, p2) = (control.clone(), p.clone());
+    tokio::spawn(async move {
+        while p2.done.load(Ordering::Relaxed) < W as u64 * 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        c2.pause();
+    });
+    let mut c = cfg();
+    c.limit = Arc::new(RateLimit::new(W as u64 * 20));
+    assert_eq!(engine::run(&c, &j, Some(b), control, p).await.unwrap(), Outcome::Paused);
+    j
+}
+
+/// Download everything of an update, but stop before it is put in place (the game runs).
+async fn update_held_at_the_end(w: &World) -> Job {
+    let up = job(w, Kind::Update);
+    let b = fetch_build(w, "Sugar").await;
+    let mut c = cfg();
+    c.in_use = Some(Arc::new(|| true));
+    assert_eq!(engine::run(&c, &up, Some(b), Control::new(), Progress::new()).await.unwrap(), Outcome::Paused);
+    up
+}
+
+fn edit_entry(w: &World, app: &str, f: impl FnOnce(&mut Value)) {
+    let p = w.legendary.join("installed.json");
+    let mut all: Value = std::fs::read(&p).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| json!({}));
+    f(&mut all[app]);
+    std::fs::write(&p, all.to_string()).unwrap();
+}
+
+/// Every file below a folder, sorted.
+fn tree(dir: &Path) -> Vec<String> {
+    fn walk(d: &Path, root: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            if e.path().is_dir() { walk(&e.path(), root, out) } else { out.push(e.path().strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")) }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_an_install_deletes_only_the_files_it_made() {
+    let w = world().await;
+    let mut files = big_game(7, 20);
+    files.push(TestFile::new("Content/Paks/a.pak", noise(1, 5000)));
+    let j = half_installed(&w, files).await;
+    std::fs::write(j.install_path.join("save.dat"), b"mine").unwrap();
+    std::fs::write(j.install_path.join("Content/mod.pak"), b"mine too").unwrap();
+    engine::discard_blocking(&j.install_path, Kind::Install, "Sugar", &w.legendary);
+    assert_eq!(tree(&j.install_path), ["Content/mod.pak", "save.dat"]);
+    assert!(!j.install_path.join("Content/Paks").exists() && !j.install_path.join(".grapple-download").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_an_old_install_keeps_a_game_installed_there_since() {
+    let w = world().await;
+    let j = half_installed(&w, big_game(7, 20)).await;
+    let before = tree(&j.install_path);
+    assert!(before.contains(&"big.pak".to_string()));
+
+    // The row of another game with the same folder name: this download is not its.
+    engine::discard_blocking(&j.install_path, Kind::Install, "Other", &w.legendary);
+    assert_eq!(tree(&j.install_path), before);
+
+    // Heroic installed the game into this folder: only grapple's own folder goes.
+    edit_entry(&w, "Sugar", |e| *e = json!({"app_name": "Sugar", "version": "9", "install_path": j.install_path.join("../rocketleague")}));
+    engine::discard_blocking(&j.install_path, Kind::Install, "Sugar", &w.legendary);
+    assert_eq!(tree(&j.install_path), ["big.pak", "small.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_list_of_games_deletes_nothing() {
+    let w = world().await;
+    let j = half_installed(&w, big_game(7, 20)).await;
+    std::fs::write(w.legendary.join("installed.json"), b"{ half").unwrap();
+    engine::discard_blocking(&j.install_path, Kind::Install, "Sugar", &w.legendary);
+    assert_eq!(tree(&j.install_path), ["big.pak", "small.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_install_whose_job_was_lost_can_be_started_again() {
+    let w = world().await;
+    let files = big_game(8, 20);
+    let j = half_installed(&w, files.clone()).await;
+    // A power cut: the file is there, its content is not.
+    std::fs::write(j.install_path.join(".grapple-download/job.json"), b"").unwrap();
+    assert!(engine::resumable(&j).is_none());
+    engine::discard_blocking(&j.install_path, Kind::Install, "Sugar", &w.legendary);
+    assert!(j.install_path.join("big.pak").exists(), "whose files these are is not known any more, so they stay");
+    let b = fetch_build(&w, "Sugar").await;
+    assert!(matches!(engine::run(&cfg(), &j, Some(b), Control::new(), Progress::new()).await.unwrap(), Outcome::Done { .. }));
+    assert_installed(&j.install_path, &files);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_game_whose_folder_was_deleted_can_be_installed_again() {
+    let w = world().await;
+    let files = big_game(8, 3);
+    let j = install(&w, "1", 1, files.clone()).await;
+    let b = fetch_build(&w, "Sugar").await;
+    let e = engine::run(&cfg(), &j, Some(b.clone()), Control::new(), Progress::new()).await.unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)), "it is there: {e}");
+    std::fs::remove_dir_all(&j.install_path).unwrap();
+    assert!(matches!(engine::run(&cfg(), &j, Some(b), Control::new(), Progress::new()).await.unwrap(), Outcome::Done { .. }));
+    assert_installed(&j.install_path, &files);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_never_brings_back_a_folder_that_is_gone() {
+    let w = world().await;
+    let j = install(&w, "1.0", 1, big_game(1, 3)).await;
+    std::fs::remove_dir_all(&j.install_path).unwrap();
+    w.epic.add("Sugar", build(&spec("2.0", 2, big_game(2, 3))));
+    let b = fetch_build(&w, "Sugar").await;
+    let before = w.epic.requests().len();
+    let e = engine::run(&cfg(), &job(&w, Kind::Update), Some(b), Control::new(), Progress::new()).await.unwrap_err();
+    assert_eq!(e.short(), "The game's folder is missing");
+    assert!(!j.install_path.exists() && w.epic.requests().len() == before);
+}
+
+// ---------------------------------------------------------------------------------------------- updates
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_waits_for_the_game_and_finishes_after_a_crash_in_its_last_step() {
+    let w = world().await;
+    let old_pak = noise(5, 200_000);
+    let v1 = vec![TestFile::new("Content/big.pak", old_pak.clone()), TestFile::new("other.bin", noise(6, 30_000))];
+    install(&w, "1.0", 1, v1.clone()).await;
+    let extra = noise(7, 5_000);
+    let (mut b2, _) = appended(&build(&spec("1.0", 1, v1.clone())), "2.0", "Content/big.pak", &old_pak, &extra);
+    // A second file that is new, so one can be in place and the other not.
+    let big = b2.manifest.files.iter().find(|f| f.name == "Content/big.pak").unwrap().clone();
+    b2.manifest.files.push(grapple_download::manifest::FileEntry { name: "Content/copy.pak".into(), ..big });
+    b2.manifest_bytes = write_manifest(&b2.manifest, true, 2);
+    w.epic.add("Sugar", b2);
+
+    let up = update_held_at_the_end(&w).await;
+    assert_installed(&up.install_path, &v1);
+    assert!(!up.install_path.join("Content/copy.pak").exists(), "nothing is put in place while the game runs");
+
+    // The last step was cut short: one file is moved, the other is not, and the old one it came from is gone.
+    let state = up.install_path.join(".grapple-download");
+    std::fs::rename(state.join("staging/Content/big.pak"), up.install_path.join("Content/big.pak")).unwrap();
+    let before = w.epic.requests().len();
+    let out = engine::run(&cfg(), &up, None, Control::new(), Progress::new()).await.unwrap();
+    assert!(matches!(out, Outcome::Done { ref version, .. } if version == "2.0"));
+    let want: Vec<u8> = old_pak.iter().chain(&extra).copied().collect();
+    for f in ["Content/big.pak", "Content/copy.pak"] {
+        assert_eq!(std::fs::read(up.install_path.join(f)).unwrap(), want, "{f}");
+    }
+    assert_eq!(w.epic.requests().len(), before, "nothing is downloaded twice");
+    assert!(!state.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_update_is_dropped_when_the_game_changed_meanwhile() {
+    let w = world().await;
+    install(&w, "1.0", 1, big_game(1, 4)).await;
+    w.epic.add("Sugar", build(&spec("2.0", 2, big_game(2, 4))));
+    let up = update_held_at_the_end(&w).await;
+    assert!(engine::resumable(&up).is_some());
+    // Heroic brought it to 3.0.
+    edit_entry(&w, "Sugar", |e| e["version"] = json!("3.0"));
+    assert!(engine::resumable(&up).is_none());
+    let v4 = big_game(4, 4);
+    w.epic.add("Sugar", build(&spec("4.0", 4, v4.clone())));
+    let b = fetch_build(&w, "Sugar").await;
+    let out = engine::run(&cfg(), &up, Some(b), Control::new(), Progress::new()).await.unwrap();
+    assert!(matches!(out, Outcome::Done { ref version, .. } if version == "4.0"));
+    assert_installed(&up.install_path, &v4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_leaves_out_what_the_player_left_out() {
+    let w = world().await;
+    let tagged = |n: &str, seed: u64, tag: &str| TestFile { tags: vec![tag.into()], ..TestFile::new(n, noise(seed, 20_000)) };
+    let files = |s: u64| vec![TestFile::new("game.bin", noise(s, 20_000)), tagged("en.pak", s + 1, "lang_en"), tagged("de.pak", s + 2, "lang_de")];
+    let j = install(&w, "1.0", 1, files(10)).await;
+    // Installed in Heroic without German.
+    std::fs::remove_file(j.install_path.join("de.pak")).unwrap();
+    edit_entry(&w, "Sugar", |e| e["install_tags"] = json!(["", "lang_en"]));
+    w.epic.add("Sugar", build(&spec("2.0", 2, files(20))));
+    let b = fetch_build(&w, "Sugar").await;
+    engine::run(&cfg(), &job(&w, Kind::Update), Some(b), Control::new(), Progress::new()).await.unwrap();
+    assert_eq!(tree(&j.install_path), ["en.pak", "game.bin"]);
+    assert_installed(&j.install_path, &files(20)[..2]);
+    let e = legendary::installed_entry(&w.legendary, "Sugar").unwrap().unwrap();
+    assert_eq!((&e["install_tags"], &e["install_size"]), (&json!(["", "lang_en"]), &json!(40_000)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn odd_version_names_install_and_update() {
+    let w = world().await;
+    let j = install(&w, "1.0/beta:2..", 1, big_game(1, 4)).await;
+    let names = tree(&w.legendary.join("manifests"));
+    assert!(names.len() == 1 && !names[0].contains([':', '/']), "{names:?}");
+    // Its file list is found again: the update removes what the new build does not have.
+    let v2 = vec![TestFile::new("small.txt", b"new".to_vec())];
+    w.epic.add("Sugar", build(&spec("2.0", 2, v2.clone())));
+    let b = fetch_build(&w, "Sugar").await;
+    engine::run(&cfg(), &job(&w, Kind::Update), Some(b), Control::new(), Progress::new()).await.unwrap();
+    assert_eq!(tree(&j.install_path), ["small.txt"]);
+}
+
+/// 40 small files, and the update that makes every one of them a little longer: all but one chunk is copied.
+fn many_files() -> (Vec<TestFile>, Vec<TestFile>, Built) {
+    let old: Vec<TestFile> = (0..40).map(|i| TestFile::new(&format!("d/{i:03}.bin"), noise(i + 1, 6_000))).collect();
+    let extra = noise(999, 50);
+    let (mut b, _) = appended(&build(&spec("1.0", 1, old.clone())), "2.0", &old[0].name, &old[0].data, &extra);
+    let part = b.manifest.files[0].parts.last().unwrap().clone();
+    let mut new = old.clone();
+    for (i, (f, m)) in new.iter_mut().zip(&mut b.manifest.files).enumerate() {
+        f.data.extend_from_slice(&extra);
+        m.sha1 = sha1(&f.data);
+        if i > 0 {
+            m.parts.push(part.clone());
+        }
+    }
+    b.manifest_bytes = write_manifest(&b.manifest, true, 2);
+    (old, new, b)
+}
+
+/// Run a job and pause it as soon as `when` says so.
+async fn pause_when(job: &Job, build: Option<Build>, when: fn(&Progress) -> bool) -> (Outcome, Arc<Progress>) {
+    let (control, p) = (Control::new(), Progress::new());
+    let (c2, p2) = (control.clone(), p.clone());
+    let watcher = std::thread::spawn(move || {
+        let t = Instant::now();
+        while !when(&p2) && t.elapsed() < Duration::from_secs(20) {
+            std::thread::yield_now();
+        }
+        c2.pause();
+    });
+    let out = engine::run(&cfg(), job, build, control, p.clone()).await.unwrap();
+    watcher.join().unwrap();
+    (out, p)
+}
+
+fn marks(j: &Job, name: &str) -> Vec<usize> {
+    std::fs::read_to_string(j.install_path.join(".grapple-download").join(name)).unwrap_or_default().lines().map(|l| l.parse().unwrap()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn copying_shows_how_far_it_is_and_a_pause_keeps_what_is_copied() {
+    let w = world().await;
+    let (old, new, b2) = many_files();
+    install(&w, "1.0", 1, old.clone()).await;
+    w.epic.add("Sugar", b2);
+    let b = fetch_build(&w, "Sugar").await;
+    let up = job(&w, Kind::Update);
+    // On a busy computer the pause can come after the last file: then once more.
+    let mut half = None;
+    for _ in 0..10 {
+        let (out, p) = pause_when(&up, Some(b.clone()), |p| p.copied.load(Ordering::Relaxed) > 0).await;
+        assert_eq!(out, Outcome::Paused);
+        let (copied, all) = (p.copied.load(Ordering::Relaxed), p.to_copy.load(Ordering::Relaxed));
+        assert_eq!(all, 40 * 6_000);
+        if copied < all {
+            assert_eq!(p.phase(), Phase::Copying);
+            half = Some(copied);
+            break;
+        }
+        engine::discard_blocking(&up.install_path, Kind::Update, "Sugar", &w.legendary);
+        assert_installed(&up.install_path, &old);
+    }
+    let copied = half.expect("paused while copying");
+    let done = marks(&up, "copies");
+    assert_eq!(done.len() as u64 * 6_000, copied, "whole files are remembered");
+    // Damage the originals of the copied ones: copied again, they would have to be downloaded whole.
+    for &i in &done {
+        let p = up.install_path.join(&b.manifest.files[i].name);
+        let mut d = std::fs::read(&p).unwrap();
+        d[7] ^= 0xFF;
+        std::fs::write(&p, d).unwrap();
+    }
+    let before = w.epic.requests().len();
+    let p = Progress::new();
+    engine::run(&cfg(), &up, None, Control::new(), p.clone()).await.unwrap();
+    assert_installed(&up.install_path, &new);
+    assert_eq!(p.copied.load(Ordering::Relaxed), 40 * 6_000);
+    assert_eq!(w.epic.requests().len() - before, 1, "only the new chunk");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_while_verifying_keeps_what_is_verified() {
+    let w = world().await;
+    let (files, ..) = many_files();
+    w.epic.add("Sugar", build(&spec("1", 1, files.clone())));
+    let b = fetch_build(&w, "Sugar").await;
+    let j = job(&w, Kind::Install);
+    let mut stopped = false;
+    for _ in 0..10 {
+        let (out, _) = pause_when(&j, Some(b.clone()), |p| p.phase() == Phase::Verifying).await;
+        stopped = out == Outcome::Paused;
+        if stopped {
+            break;
+        }
+        std::fs::remove_dir_all(&j.install_path).unwrap();
+    }
+    assert!(stopped, "it stops in the middle");
+    let known = marks(&j, "verified").len();
+    assert!(known < 40, "{known}");
+    let before = w.epic.requests().len();
+    assert!(matches!(engine::run(&cfg(), &j, None, Control::new(), Progress::new()).await.unwrap(), Outcome::Done { .. }));
+    assert_installed(&j.install_path, &files);
+    assert_eq!(w.epic.requests().len(), before);
 }

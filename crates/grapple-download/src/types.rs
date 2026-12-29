@@ -42,6 +42,8 @@ impl DlKind {
 pub enum DlState {
     Queued,
     Starting,
+    /// An update takes over what the installed build already has; the byte counts are the copy's.
+    Copying,
     Downloading,
     Verifying,
     Installing,
@@ -83,6 +85,9 @@ pub struct DlItem {
     pub can_cancel: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why a queued one is not starting, in a few words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<i64>,
 }
@@ -106,6 +111,9 @@ pub struct DlSnapshot {
     pub done: Vec<DlItem>,
     pub paused_all: bool,
     pub steam_bridge: BridgeState,
+    /// Something the player has to do before updates can go on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +140,7 @@ pub struct ProtonChoice {
 pub struct InstallPlan {
     pub game: String,
     pub store: DlStore,
+    /// Space needed on the drive (Steam only says that, not what it downloads).
     pub size_bytes: Option<u64>,
     pub targets: Vec<InstallTarget>,
     /// Epic on Linux only.
@@ -195,6 +204,10 @@ pub enum UpdateCheck {
     Available,
     /// An update exists and is in the queue.
     Queued,
-    /// The update is already downloading (or paused part way).
+    /// The update is already downloading.
     Downloading,
+    Paused,
+    Failed,
+    /// Only the Epic Games Launcher has this game installed: it does the updating.
+    EpicLauncher,
 }

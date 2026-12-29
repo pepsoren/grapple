@@ -6,6 +6,7 @@ mod common;
 use common::*;
 use futures_util::future::BoxFuture;
 use grapple_download::fsutil::Space;
+use grapple_download::queue::{AVAILABLE, QueueDb, Row};
 use grapple_download::testkit::{GameSpec, TestFile, build, noise, sample_files};
 use grapple_download::*;
 use grapple_launch::epic_auth::{EpicApi, EpicAuth};
@@ -25,6 +26,7 @@ struct TestHost {
     steam_urls: Mutex<Vec<String>>,
     restarts: Arc<AtomicUsize>,
     steam_game: AtomicBool,
+    playing: Mutex<Option<String>>,
     names: HashMap<String, String>,
 }
 
@@ -43,6 +45,9 @@ impl Host for TestHost {
     }
     fn steam_game_running(&self) -> bool {
         self.steam_game.load(Ordering::SeqCst)
+    }
+    fn game_running(&self, id: &str) -> bool {
+        self.playing.lock().unwrap().as_deref() == Some(id)
     }
     fn steam_open_url(&self, url: &str) -> Result<()> {
         self.steam_urls.lock().unwrap().push(url.into());
@@ -387,4 +392,446 @@ async fn settings_round_trip_and_survive_a_restart() {
     let db = w.tmp.path().join("home/.local/share/grapple/downloads.db");
     assert!(db.exists(), "own SQLite file");
     let _ = (Path::new("x"),);
+}
+
+// ---------------------------------------------------------------------------------------------- waiting, updates
+
+const SUGAR: &str = "epic:Sugar";
+const HOME_GAMES: &str = "~/Games/Heroic";
+const FIVE: Duration = Duration::from_millis(500);
+
+/// Rocket League 1.0, installed through the queue.
+async fn sugar(tweak: impl FnOnce(&mut Config)) -> World {
+    let w = world(tweak).await;
+    w.epic.add("Sugar", build(&spec("Sugar", "1.0", 1, sample_files(W as usize, 1))));
+    w.dl.install_start(SUGAR, HOME_GAMES).await.unwrap();
+    until("installed", || in_done(&w.dl.snapshot(), SUGAR) && w.dl.snapshot().active.is_none()).await;
+    w
+}
+
+impl World {
+    fn publish(&self, version: &str) {
+        let seed = version.as_bytes()[0] as u32;
+        self.epic.add("Sugar", build(&spec("Sugar", version, seed, sample_files(W as usize, seed as u64))));
+    }
+    fn version(&self) -> String {
+        legendary::installed_entry(&self.legendary, "Sugar").unwrap().unwrap()["version"].as_str().unwrap().into()
+    }
+    fn item(&self, id: &str) -> Option<DlItem> {
+        let s = self.dl.snapshot();
+        s.queued.into_iter().chain(s.updates).chain(s.active).find(|i| i.game == id)
+    }
+    fn set(&self, f: impl FnOnce(&mut DlSettings)) {
+        let mut s = self.dl.settings_get();
+        f(&mut s);
+        self.dl.settings_set(s).unwrap();
+    }
+    fn set_installed(&self, app: &str, dir: &Path, more: serde_json::Value) {
+        let p = self.legendary.join("installed.json");
+        let mut all: serde_json::Value = std::fs::read(&p).ok().map_or(serde_json::json!({}), |b| serde_json::from_slice(&b).unwrap());
+        all[app] = serde_json::json!({"app_name": app, "install_path": dir, "version": "1.0", "platform": "Windows"});
+        for (k, v) in more.as_object().unwrap() {
+            all[app][k] = v.clone();
+        }
+        std::fs::write(&p, all.to_string()).unwrap();
+    }
+}
+
+fn update_row(state: &str) -> Row {
+    Row {
+        id: SUGAR.into(),
+        store: DlStore::Epic,
+        kind: DlKind::Update,
+        target_dir: HOME_GAMES.into(),
+        position: 1,
+        state: state.into(),
+        bytes_done: 0,
+        bytes_total: None,
+        added_at: 1,
+        finished_at: None,
+        error: (state == "error").then(|| "Can't reach the download server, try again".into()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_connection_a_download_waits_and_goes_on_by_itself() {
+    let w = world(|c| c.retry_waits = vec![Duration::from_millis(200), Duration::from_millis(400)]).await;
+    w.publish("1.0");
+    w.epic.down(true);
+    w.dl.install_start(SUGAR, HOME_GAMES).await.unwrap();
+    until("it waits", || w.item(SUGAR).is_some_and(|i| i.note.is_some())).await;
+    let i = w.item(SUGAR).unwrap();
+    assert_eq!((i.state, i.error, i.note.as_deref()), (DlState::Queued, None, Some("Can't connect, trying again soon")));
+
+    // Paused by the player, it stays paused.
+    w.dl.pause(SUGAR).await.unwrap();
+    until("paused", || w.item(SUGAR).is_some_and(|i| i.state == DlState::Paused)).await;
+    w.epic.down(false);
+    tokio::time::sleep(FIVE * 2).await;
+    assert_eq!(w.item(SUGAR).unwrap().state, DlState::Paused);
+
+    w.epic.down(true);
+    w.dl.resume(SUGAR).await.unwrap();
+    until("it waits again", || w.item(SUGAR).is_some_and(|i| i.note.is_some())).await;
+    w.epic.down(false);
+    until("done", || in_done(&w.dl.snapshot(), SUGAR)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wait_grows_and_start_now_ends_it() {
+    let w = world(|c| c.retry_waits = vec![Duration::from_millis(100), Duration::from_secs(3600)]).await;
+    w.publish("1.0");
+    w.epic.down(true);
+    w.dl.install_start(SUGAR, HOME_GAMES).await.unwrap();
+    until("the first try", || w.item(SUGAR).is_some_and(|i| i.note.is_some())).await;
+    tokio::time::sleep(FIVE * 2).await;
+    w.epic.down(false);
+    tokio::time::sleep(FIVE).await;
+    assert_eq!(w.item(SUGAR).unwrap().state, DlState::Queued, "the second wait is the long one");
+    w.dl.start_now(SUGAR).await.unwrap();
+    until("done", || in_done(&w.dl.snapshot(), SUGAR)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn being_offline_is_no_update_and_the_check_is_made_again_soon() {
+    let w = world(|c| {
+        c.first_update_check = Duration::from_millis(50);
+        c.update_retry = Duration::from_millis(200);
+    })
+    .await;
+    let dir = w.games.join("rocketleague");
+    std::fs::create_dir_all(&dir).unwrap();
+    w.set_installed("Sugar", &dir, serde_json::json!({}));
+    // What Heroic wrote long ago.
+    std::fs::write(w.legendary.join("assets.json"), r#"{"Windows": [{"app_name": "Sugar", "build_version": "0.5", "asset_id": "Sugar", "namespace": "ns1", "catalog_item_id": "cat1", "label_name": "Live"}]}"#).unwrap();
+    w.epic.down(true);
+    assert!(w.dl.check_updates().await.is_err());
+    assert!(w.item(SUGAR).is_none(), "no update out of thin air");
+    w.set(|s| s.auto_update = false);
+    w.publish("2.0");
+    w.epic.down(false);
+    until("the check after the failed one", || w.item(SUGAR).is_some()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_row_goes_when_the_game_is_up_to_date_whatever_its_state() {
+    for state in ["error", "paused", AVAILABLE] {
+        let w = world(|c| QueueDb::open(&c.db_path).unwrap().put(&update_row(state)).unwrap()).await;
+        let dir = w.games.join("rocketleague");
+        std::fs::create_dir_all(dir.join(".grapple-download")).unwrap();
+        std::fs::write(dir.join("game.exe"), b"x").unwrap();
+        w.set_installed("Sugar", &dir, serde_json::json!({}));
+        w.publish("1.0");
+        assert!(w.item(SUGAR).is_some(), "{state}");
+        w.dl.check_updates().await.unwrap();
+        assert!(w.item(SUGAR).is_none(), "{state}");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["game.exe"], "the game stays, what the update left goes");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_update_is_tried_again_by_the_regular_check_only() {
+    let w = sugar(|c| {
+        c.first_update_check = Duration::from_millis(1500);
+        c.update_every = Duration::from_millis(1500);
+    })
+    .await;
+    w.set(|s| s.auto_update = false);
+    w.publish("2.0");
+    w.dl.check_updates().await.unwrap();
+    let db = QueueDb::open(&w.tmp.path().join("home/.local/share/grapple/downloads.db")).unwrap();
+    db.set_state(SUGAR, "error", Some("Not enough space")).unwrap();
+    assert_eq!(w.dl.check_update(SUGAR).await.unwrap(), UpdateCheck::Failed);
+    db.set_state(SUGAR, "paused", None).unwrap();
+    assert_eq!(w.dl.check_update(SUGAR).await.unwrap(), UpdateCheck::Paused);
+    db.set_state(SUGAR, "error", Some("Not enough space")).unwrap();
+    w.set(|s| s.auto_update = true);
+    until("updated", || w.version() == "2.0").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_game_is_neither_uninstalled_nor_updated() {
+    let w = sugar(|_| {}).await;
+    // Both "while playing" switches off: only the game itself is in the way.
+    w.set(|s| (s.pause_while_playing, s.update_only_when_idle) = (false, false));
+    let exe = w.games.join("rocketleague/Binaries/Win64/Game.exe");
+    let old = std::fs::read(&exe).unwrap();
+    let play = |id: Option<&str>| *w.host.playing.lock().unwrap() = id.map(str::to_string);
+
+    play(Some(SUGAR));
+    w.dl.set_playing(true, false).await;
+    assert_eq!(w.dl.uninstall(SUGAR).await.unwrap_err().to_string(), "Close the game first");
+    w.publish("2.0");
+    w.dl.check_updates().await.unwrap();
+    tokio::time::sleep(FIVE).await;
+    let i = w.item(SUGAR).unwrap();
+    assert_eq!((i.state, i.note.as_deref()), (DlState::Queued, Some("Close the game to update")));
+    assert_eq!(std::fs::read(&exe).unwrap(), old);
+
+    // Closed: the update runs. Started again in the middle: it makes way.
+    w.set(|s| s.speed_limit_bytes = W as u64 * 3);
+    play(None);
+    w.dl.set_playing(false, false).await;
+    until("it runs", || w.dl.snapshot().active.is_some()).await;
+    play(Some(SUGAR));
+    w.dl.set_playing(true, false).await;
+    until("it stops", || w.dl.snapshot().active.is_none()).await;
+    assert_eq!(w.item(SUGAR).unwrap().state, DlState::Queued);
+    assert_eq!((std::fs::read(&exe).unwrap(), w.version().as_str()), (old, "1.0"));
+    w.set(|s| s.speed_limit_bytes = 0);
+    play(None);
+    w.dl.set_playing(false, false).await;
+    until("updated", || w.version() == "2.0").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_update_is_not_offered_again_but_the_next_one_is() {
+    let w = sugar(|_| {}).await;
+    w.set(|s| s.auto_update = false);
+    w.publish("2.0");
+    w.dl.check_updates().await.unwrap();
+    // Started, then cancelled while it waits for its turn.
+    w.dl.pause_all(true).await.unwrap();
+    QueueDb::open(&w.tmp.path().join("home/.local/share/grapple/downloads.db")).unwrap().set_state(SUGAR, "queued", None).unwrap();
+    w.dl.cancel(SUGAR).await.unwrap();
+    w.dl.check_updates().await.unwrap();
+    assert!(w.item(SUGAR).is_none(), "not this one again");
+    assert_eq!(w.dl.check_update(SUGAR).await.unwrap(), UpdateCheck::Available, "asked for, it is there");
+    w.dl.cancel(SUGAR).await.unwrap();
+    w.publish("3.0");
+    w.dl.check_updates().await.unwrap();
+    assert!(w.item(SUGAR).is_some());
+    assert_eq!(w.version(), "1.0");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switching_automatic_updates_on_starts_the_listed_ones() {
+    let w = sugar(|_| {}).await;
+    w.set(|s| s.auto_update = false);
+    w.publish("2.0");
+    w.dl.check_updates().await.unwrap();
+    tokio::time::sleep(FIVE).await;
+    assert_eq!(w.version(), "1.0");
+    w.set(|s| s.auto_update = true);
+    until("updated", || w.version() == "2.0").await;
+}
+
+/// Its folder deleted by hand, or on a drive that is not plugged in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_game_without_its_folder_is_not_updated_but_can_be_installed() {
+    let w = sugar(|_| {}).await;
+    std::fs::remove_dir_all(w.games.join("rocketleague")).unwrap();
+    w.publish("2.0");
+    w.dl.check_updates().await.unwrap();
+    assert!(w.item(SUGAR).is_none());
+    w.dl.install_start(SUGAR, "~/Elsewhere").await.unwrap();
+    until("installed again", || w.version() == "2.0" && w.dl.snapshot().active.is_none()).await;
+    assert!(w.tmp.path().join("home/Elsewhere/rocketleague/readme.txt").exists() && !w.games.join("rocketleague").exists());
+    assert_eq!(w.dl.install_start(SUGAR, HOME_GAMES).await.unwrap_err().to_string(), "already installed");
+}
+
+// ---------------------------------------------------------------------------------------------- what stays
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clearing_an_old_install_keeps_the_game_heroic_installed_since() {
+    let w = world(|_| {}).await;
+    w.epic.add("Sugar", build(&spec("Sugar", "1.0", 1, big(3, 60))));
+    w.set(|s| s.speed_limit_bytes = W as u64 * 10);
+    w.dl.install_start(SUGAR, HOME_GAMES).await.unwrap();
+    until("a part", || w.dl.snapshot().active.is_some_and(|a| a.bytes_done > 0)).await;
+    w.dl.pause(SUGAR).await.unwrap();
+    until("paused", || w.item(SUGAR).is_some_and(|i| i.state == DlState::Paused)).await;
+    let dir = w.games.join("rocketleague");
+    std::fs::write(dir.join("big.pak"), b"Heroic's").unwrap();
+    w.set_installed("Sugar", &dir, serde_json::json!({"version": "9"}));
+    // Going on would write over it.
+    w.dl.resume(SUGAR).await.unwrap();
+    until("refused", || w.item(SUGAR).is_some_and(|i| i.error.as_deref() == Some("already installed"))).await;
+    w.dl.cancel(SUGAR).await.unwrap();
+    assert!(w.item(SUGAR).is_none());
+    assert_eq!(std::fs::read(dir.join("big.pak")).unwrap(), b"Heroic's");
+    assert!(!dir.join(".grapple-download").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn uninstall_never_takes_other_games_along() {
+    let egl = tempfile::tempdir().unwrap();
+    let w = world(|c| c.egl_dir = Some(egl.path().into())).await;
+    let all = w.tmp.path().join("home/Everything");
+    let put = |d: &Path| {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("game.exe"), b"x").unwrap();
+    };
+    put(&all);
+    w.set_installed("Sugar", &all, serde_json::json!({}));
+    let refused = |what: &'static str| {
+        let (dl, all) = (w.dl.clone(), all.clone());
+        async move {
+            assert_eq!(dl.uninstall(SUGAR).await.unwrap_err().to_string(), "Other games are in this folder", "{what}");
+            assert!(all.join("game.exe").exists(), "{what}");
+        }
+    };
+
+    // Another Epic game inside, written another way.
+    put(&all.join("Fall Guys"));
+    w.set_installed("FallGuys", &all.join("Fall Guys/../Fall Guys"), serde_json::json!({}));
+    refused("inside").await;
+    w.set_installed("FallGuys", &all, serde_json::json!({}));
+    refused("the same folder").await;
+    // An add-on of the game itself does not count, and a neighbour is no reason.
+    let next = w.tmp.path().join("home/Everything else");
+    put(&next);
+    w.set_installed("FallGuys", &next, serde_json::json!({}));
+    w.set_installed("SugarDlc", &all, serde_json::json!({"is_dlc": true}));
+
+    // One of the Epic Games Launcher.
+    let items = egl.path().join("EpicGamesLauncher/Data/Manifests");
+    std::fs::create_dir_all(&items).unwrap();
+    let item = serde_json::json!({"AppName": "Egl", "DisplayName": "Egl", "InstallLocation": all.join("Egl"), "LaunchExecutable": "a.exe", "bIsApplication": true, "AppCategories": ["games", "applications"]});
+    std::fs::write(items.join("a.item"), item.to_string()).unwrap();
+    refused("the Epic Games Launcher's").await;
+    std::fs::remove_file(items.join("a.item")).unwrap();
+
+    // The folder new games go to.
+    w.set(|s| s.epic_default_dir = "~/Everything/Games".into());
+    refused("the default folder").await;
+    w.set(|s| s.epic_default_dir = HOME_GAMES.into());
+
+    std::fs::remove_dir_all(all.join("Fall Guys")).unwrap();
+    w.dl.uninstall(SUGAR).await.unwrap();
+    assert!(!all.exists() && next.join("game.exe").exists());
+    assert!(legendary::installed_entry(&w.legendary, "FallGuys").unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_epic_games_launchers_own_games_are_left_to_it() {
+    let egl = tempfile::tempdir().unwrap();
+    let w = world(|c| c.egl_dir = Some(egl.path().into())).await;
+    let dir = w.tmp.path().join("home/EpicGames/rl");
+    std::fs::create_dir_all(&dir).unwrap();
+    let items = egl.path().join("EpicGamesLauncher/Data/Manifests");
+    std::fs::create_dir_all(&items).unwrap();
+    let item = serde_json::json!({"AppName": "Sugar", "DisplayName": "Rocket League", "InstallLocation": dir, "LaunchExecutable": "a.exe", "bIsApplication": true, "AppCategories": ["games", "applications"]});
+    std::fs::write(items.join("a.item"), item.to_string()).unwrap();
+    assert_eq!(w.dl.check_update(SUGAR).await.unwrap(), UpdateCheck::EpicLauncher);
+    assert_eq!(w.dl.update_now(SUGAR).await.unwrap_err().to_string(), "The Epic Games Launcher updates this game");
+    assert_eq!(w.dl.uninstall(SUGAR).await.unwrap_err().to_string(), "Uninstall it in the Epic Games Launcher");
+    assert!(dir.exists());
+}
+
+// ---------------------------------------------------------------------------------------------- sign-in, overlay
+
+/// The saved sign-in ran out; a new one can be had, or not.
+struct Tokens {
+    good: AtomicBool,
+    fresh: AtomicUsize,
+}
+
+impl grapple_download::epic::TokenSource for Tokens {
+    fn token(&self) -> BoxFuture<'_, Result<grapple_launch::plan::Secret>> {
+        Box::pin(async { Ok(grapple_launch::plan::Secret::new("old")) })
+    }
+    fn fresh(&self) -> BoxFuture<'_, Result<grapple_launch::plan::Secret>> {
+        self.fresh.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { if self.good.load(Ordering::SeqCst) { Ok(grapple_launch::plan::Secret::new(TOKEN)) } else { Err(Error::SignedOut) } })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_sign_in_is_renewed_once_and_then_said() {
+    let tokens = Arc::new(Tokens { good: AtomicBool::new(false), fresh: AtomicUsize::new(0) });
+    let t = tokens.clone();
+    let w = world(|c| c.tokens = t).await;
+    let dir = w.games.join("rocketleague");
+    std::fs::create_dir_all(&dir).unwrap();
+    w.set_installed("Sugar", &dir, serde_json::json!({}));
+    w.publish("1.0");
+    assert!(matches!(w.dl.check_updates().await, Err(Error::SignedOut)));
+    assert_eq!(tokens.fresh.load(Ordering::SeqCst), 1);
+    assert_eq!(w.dl.snapshot().notice.as_deref(), Some("Epic sign-in expired, sign in again in Heroic"));
+    tokens.good.store(true, Ordering::SeqCst);
+    w.dl.check_updates().await.unwrap();
+    assert_eq!(w.dl.snapshot().notice, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_overlay_updates_itself_but_not_while_everything_is_paused() {
+    let every = Duration::from_millis(100);
+    let w = world(|c| (c.first_update_check, c.update_every, c.update_retry) = (every, every, every)).await;
+    let overlay = |v: &str| {
+        let files = vec![TestFile::new(grapple_launch::eos::MARKER, noise(v.len() as u64, 30_000))];
+        build(&spec(eos_overlay::APP_NAME, v, v.len() as u32, files))
+    };
+    let version = || eos_overlay::installed_version(&w.dl.eos_overlay_dir());
+    w.dl.pause_all(true).await.unwrap();
+    w.epic.add(eos_overlay::APP_NAME, overlay("1"));
+    w.dl.eos_overlay_install().await.unwrap();
+    assert_eq!(version().as_deref(), Some("1"), "asked for, it comes at once");
+    w.epic.add(eos_overlay::APP_NAME, overlay("20"));
+    tokio::time::sleep(FIVE).await;
+    assert_eq!(version().as_deref(), Some("1"));
+    w.dl.pause_all(false).await.unwrap();
+    until("the new overlay", || version().as_deref() == Some("20")).await;
+    w.dl.set_playing(true, false).await;
+    w.epic.add(eos_overlay::APP_NAME, overlay("300"));
+    tokio::time::sleep(FIVE).await;
+    assert_eq!(version().as_deref(), Some("20"), "not during a game");
+    w.dl.set_playing(false, false).await;
+    until("after the game", || version().as_deref() == Some("300")).await;
+}
+
+// ---------------------------------------------------------------------------------------------- Steam
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steam_install_cancelled_in_steam_is_not_ready() {
+    let w = world(|_| {}).await;
+    let file = w.steam.join("steamapps/appmanifest_252490.acf");
+    std::fs::write(&file, acf(252490, 1026, 4_000_000, 1_000_000)).unwrap();
+    until("it downloads", || w.dl.snapshot().active.is_some()).await;
+    std::fs::remove_file(&file).unwrap();
+    until("it is gone", || w.dl.snapshot().active.is_none()).await;
+    assert!(!in_done(&w.dl.snapshot(), "steam:252490"));
+    assert!(w.host.notified.lock().unwrap().is_empty());
+}
+
+/// A world with the bridge connected to a fake Steam; `off`: a grapple that crashed left Steam's downloads off.
+async fn bridged(off: bool) -> (World, common::steam::Fake) {
+    let (port, fake) = common::steam::start(common::steam::Fake::default()).await;
+    let w = world(|c| {
+        let db = QueueDb::open(&c.db_path).unwrap();
+        db.set_setting("settings", &DlSettings { steam_bridge: true, steam_bridge_port: port, ..DlSettings::default() }).unwrap();
+        db.set_setting("steam_off", &off).unwrap();
+    })
+    .await;
+    until("the bridge", || w.dl.snapshot().steam_bridge == BridgeState::On).await;
+    (w, fake)
+}
+
+fn steam_off(w: &World) -> bool {
+    QueueDb::open(&w.tmp.path().join("home/.local/share/grapple/downloads.db")).unwrap().setting("steam_off").unwrap().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steam_downloads_come_back_on_after_a_crash() {
+    let (w, fake) = bridged(true).await;
+    until("on again", || fake.switched() == [true] && !steam_off(&w)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steam_downloads_are_off_during_a_game_and_on_before_the_bridge_goes() {
+    let (w, fake) = bridged(false).await;
+    tokio::time::sleep(FIVE).await;
+    assert!(fake.switched().is_empty(), "the player's own choice in Steam is left alone");
+    w.dl.set_playing(true, true).await;
+    assert_eq!((fake.switched(), steam_off(&w)), (vec![false], true), "saved while it is off");
+    w.dl.set_playing(false, false).await;
+    assert_eq!((fake.switched(), steam_off(&w)), (vec![false, true], false));
+    // "Pause all" stays through a game.
+    w.dl.pause_all(true).await.unwrap();
+    w.dl.set_playing(true, true).await;
+    w.dl.set_playing(false, false).await;
+    assert_eq!(fake.switched(), [false, true, false]);
+    w.dl.steam_bridge_set(false).await.unwrap();
+    assert_eq!((fake.switched(), steam_off(&w)), (vec![false, true, false, true], false));
 }

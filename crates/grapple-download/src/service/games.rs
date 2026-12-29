@@ -5,11 +5,10 @@
 //! installed, and which build, is always read from the folder itself.
 
 use super::*;
-use grapple_core::job::CANCEL;
 use grapple_games::engine as games_engine;
 use grapple_games::installed::{self, Current};
 use grapple_games::list::GameList;
-use serde::{Deserialize, Serialize};
+use grapple_games::list::this_system;
 
 /// One of grapple's own games, as it is on this computer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,11 +44,6 @@ fn key(slug: &str) -> String {
     format!("game.{slug}")
 }
 
-/// Is there something to do for this build? The same build under a higher `seq` is not an update.
-fn newer(list: &GameList, dir: &Path, cur: &Current) -> bool {
-    (list.seq > cur.seq && list.build != cur.build) || !installed::missing(dir, cur).is_empty()
-}
-
 impl Downloads {
     pub(super) fn grapple_game(&self, id: &str) -> Option<CatalogueGame> {
         let slug = id.strip_prefix("grapple:")?;
@@ -76,6 +70,11 @@ impl Downloads {
         let dir = self.record(game.slug).dir?;
         let cur = installed::current(&dir).filter(|c| c.game == game.slug)?;
         Some((dir, cur))
+    }
+
+    /// The folders of the installed ones.
+    pub(super) fn game_folders(&self) -> Vec<PathBuf> {
+        self.inner.cfg.games.iter().filter_map(|g| self.record(g.slug).dir).collect()
     }
 
     pub(super) fn wanted(&self, id: &str) -> bool {
@@ -121,23 +120,27 @@ impl Downloads {
         }
         tokio::time::sleep(self.inner.cfg.games_first_check).await;
         loop {
-            self.check_games().await;
-            tokio::time::sleep(self.inner.cfg.games_check_every).await;
+            let done = self.check_games(true).await;
+            tokio::time::sleep(if done { self.inner.cfg.games_check_every } else { self.inner.cfg.update_retry }).await;
         }
     }
 
-    /// Look for updates of the installed ones. A check that fails changes nothing.
-    pub(super) async fn check_games(&self) {
+    /// Look for updates of the installed ones. A check that fails changes nothing. `false`: try again soon.
+    pub(super) async fn check_games(&self, scheduled: bool) -> bool {
+        let mut done = true;
         for g in &self.inner.cfg.games {
-            if let Err(e) = self.check_game(g).await {
+            if let Err(e) = self.check_game(g, scheduled).await {
                 tracing::info!("downloads: update check of {}: {e}", g.name);
+                done &= e.waits().is_none();
             }
         }
+        done
     }
 
     /// One look at the list. A newer build goes in the queue (or under "Updates", when updating is not automatic);
-    /// otherwise nothing happens at all.
-    pub(super) async fn check_game(&self, game: &CatalogueGame) -> Result<()> {
+    /// otherwise nothing happens at all. The same build under a higher `seq` is not an update, and neither is one that
+    /// is not made for this system.
+    pub(super) async fn check_game(&self, game: &CatalogueGame, scheduled: bool) -> Result<()> {
         if self.installed_game(game).is_none() {
             return Ok(());
         }
@@ -145,34 +148,14 @@ impl Downloads {
         // Read again: an update may have finished meanwhile.
         let Some((dir, cur)) = self.installed_game(game) else { return Ok(()) };
         let id = id_of(game);
-        let row = self.inner.db.get(&id)?.filter(|r| r.state != "done");
-        if !newer(&list, &dir, &cur) {
-            if row.is_some_and(|r| r.kind == DlKind::Update && matches!(r.state.as_str(), "queued" | "error" | AVAILABLE)) && self.running_is(&id).is_none() {
-                self.inner.db.remove(&id)?;
-                self.changed();
-            }
+        let broken = !installed::missing(&dir, &cur).is_empty();
+        if list.system(&this_system()).is_err() || !(broken || (list.seq > cur.seq && list.build != cur.build)) {
+            return self.no_update(&id).await;
+        }
+        if !broken && self.offer(&id).skipped.as_ref() == Some(&list.build) {
             return Ok(());
         }
-        if row.is_some() {
-            return Ok(());
-        }
-        let auto = self.settings().auto_update;
-        self.inner.db.put(&Row {
-            id,
-            store: DlStore::Grapple,
-            kind: DlKind::Update,
-            target_dir: tilde(dir.parent().unwrap_or(&dir), &self.inner.cfg.home),
-            position: self.inner.db.max_position()? + 1,
-            state: if auto { "queued".into() } else { AVAILABLE.into() },
-            bytes_done: 0,
-            bytes_total: None,
-            added_at: now(),
-            finished_at: None,
-            error: None,
-        })?;
-        self.inner.wake.notify_one();
-        self.changed();
-        Ok(())
+        self.offer_update(&id, &list.build, tilde(dir.parent().unwrap_or(&dir), &self.inner.cfg.home), scheduled)
     }
 
     /// Before a start: a short look at the list, and when there is a newer build, wait for it (it goes first, even
@@ -180,7 +163,7 @@ impl Downloads {
     /// game from starting.
     pub async fn before_start(&self, id: &str) -> BeforeStart {
         let Some(game) = self.grapple_game(id) else { return BeforeStart::Start };
-        match tokio::time::timeout(self.inner.cfg.games_check_limit, self.check_game(&game)).await {
+        match tokio::time::timeout(self.inner.cfg.games_check_limit, self.check_game(&game, false)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 tracing::info!("downloads: {id} starts without an update check: {e}");
@@ -203,6 +186,7 @@ impl Downloads {
     }
 
     async fn update_first(&self, id: &str) -> BeforeStart {
+        self.no_wait(id);
         if self.running_is(id).is_none() {
             let first = self.inner.db.min_position().unwrap_or(0) - 1;
             if self.inner.db.set_position(id, first).and_then(|()| self.inner.db.set_state(id, "queued", None)).is_err() {
@@ -222,6 +206,8 @@ impl Downloads {
                     Ok(Some(s)) => match s.as_str() {
                         "done" | "error" => return BeforeStart::Start,
                         "paused" => return BeforeStart::Stopped,
+                        // It could not connect: play what is here, the update comes later.
+                        "queued" if self.inner.waits.lock().unwrap().contains_key(id) => return BeforeStart::Start,
                         _ => {}
                     },
                     Err(_) => return BeforeStart::Start,
@@ -248,6 +234,9 @@ impl Downloads {
         let disk = self.disk(game);
         let _disk = disk.lock().await;
         let dir = self.game_dir(row, game)?;
+        if row.kind == DlKind::Update && self.installed_game(game).is_none() {
+            return Err(Error::Invalid(engine::NO_FOLDER.into()));
+        }
         let (engine, control) = (self.games_engine(), &running.control);
         // `None`: stopped while asking.
         let ask = || async {
@@ -283,7 +272,7 @@ impl Downloads {
                 Ok(games_engine::Outcome::Cancelled) => return Ok(Ended::Cancelled),
                 // A new build published in the middle takes the old files away: go on with the new one. The pieces
                 // that are here already count for it. `seq` only goes up, so this ends.
-                Err(e @ (grapple_games::Error::Network(_) | grapple_games::Error::List(_) | grapple_games::Error::Damaged)) => match ask().await {
+                Err(e @ (grapple_games::Error::Network(_) | grapple_games::Error::Gone(_) | grapple_games::Error::List(_) | grapple_games::Error::Damaged)) => match ask().await {
                     None => return stopped().await,
                     Some(Ok(new)) if new.seq > list.seq => list = new,
                     Some(_) => return Err(e.into()),
@@ -295,8 +284,6 @@ impl Downloads {
 
     /// Throw away what a paused or waiting download left on disk.
     pub(super) async fn discard_game(&self, row: &Row, game: &CatalogueGame) -> Result<()> {
-        // Out of the queue first, so it does not start again meanwhile.
-        self.inner.db.remove(&row.id)?;
         let Ok(dir) = self.game_dir(row, game) else { return Ok(()) };
         let disk = self.disk(game);
         let _disk = disk.lock().await;
@@ -308,7 +295,7 @@ impl Downloads {
         let default = self.epic_default_dir();
         let plan = self.games_engine().plan(game, &list, &default.join(game.folder)).await?;
         let targets = self.epic_dirs().iter().map(|d| self.target(d, Some(plan.size), *d == default)).collect();
-        Ok(InstallPlan { game: id_of(game), store: DlStore::Grapple, size_bytes: Some(plan.download), targets, protons: None })
+        Ok(InstallPlan { game: id_of(game), store: DlStore::Grapple, size_bytes: Some(plan.size), targets, protons: None })
     }
 
     pub(super) fn may_install(&self, game: &CatalogueGame, target: &Path) -> Result<()> {

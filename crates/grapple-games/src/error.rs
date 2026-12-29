@@ -19,6 +19,9 @@ pub enum Error {
     File { path: PathBuf, source: std::io::Error },
     #[error("network: {0}")]
     Network(String),
+    /// The server answered, and does not have (or will not give) the file.
+    #[error("server: {0}")]
+    Gone(String),
     /// Data that still had the wrong hash after it was downloaded again.
     #[error("the download is damaged")]
     Damaged,
@@ -33,6 +36,13 @@ impl Error {
         Error::File { path: path.into(), source }
     }
 
+    /// An answer that is not a success: trouble that passes, or a plain no.
+    pub(crate) fn status(s: reqwest::StatusCode) -> Error {
+        use reqwest::StatusCode as S;
+        let text = format!("the server answered {s}");
+        if s.is_client_error() && !matches!(s, S::REQUEST_TIMEOUT | S::TOO_MANY_REQUESTS) { Error::Gone(text) } else { Error::Network(text) }
+    }
+
     /// The text shown on a download item (the same words as grapple-download's).
     pub fn short(&self) -> String {
         match self {
@@ -40,6 +50,7 @@ impl Error {
             Error::File { source, .. } if source.kind() == std::io::ErrorKind::StorageFull => "Not enough space".into(),
             Error::File { .. } => "Can't write the game's files".into(),
             Error::Network(_) => "Can't reach the download server, try again".into(),
+            Error::Gone(_) => "The download isn't there, try again later".into(),
             Error::Damaged => "Download damaged, try again".into(),
             Error::List(_) | Error::Signature | Error::Older { .. } => "This update can't be trusted, try again later".into(),
             Error::System(_) => "Not made for this system".into(),

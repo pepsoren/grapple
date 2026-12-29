@@ -4,7 +4,7 @@
 use crate::fsutil;
 use grapple_scan::steam_flags as flags;
 use grapple_scan::vdf::Vdf;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -229,6 +229,8 @@ pub struct WatchResult {
     pub apps: Vec<SteamApp>,
     /// Downloads that were seen running and are now installed.
     pub finished: Vec<u32>,
+    /// Everything whole and up to date.
+    pub installed: HashSet<u32>,
 }
 
 impl SteamWatch {
@@ -259,7 +261,7 @@ impl SteamWatch {
         }
         let now = Instant::now();
         let mut apps = Vec::new();
-        let mut installed_now: HashMap<u32, bool> = HashMap::new();
+        let mut installed = HashSet::new();
         for lib in &self.libraries {
             let Ok(rd) = std::fs::read_dir(lib.join("steamapps")) else { continue };
             for e in rd.flatten() {
@@ -270,7 +272,9 @@ impl SteamWatch {
                 }
                 let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
                 let Some(acf) = parse_acf(&text, lib) else { continue };
-                installed_now.insert(acf.appid, acf.state_flags & flags::FULLY_INSTALLED != 0 && acf.state_flags & flags::UPDATE_REQUIRED == 0);
+                if acf.state_flags & flags::FULLY_INSTALLED != 0 && acf.state_flags & flags::UPDATE_REQUIRED == 0 {
+                    installed.insert(acf.appid);
+                }
                 let dl = lib.join("steamapps").join("downloading").join(acf.appid.to_string());
                 let size = if acf.state_flags & flags::ACTIVE_UPDATE != 0 { fsutil::dir_size(&dl) } else { 0 };
                 if let Some(mut app) = classify(&acf, size) {
@@ -304,13 +308,13 @@ impl SteamWatch {
             }
         }
         for appid in self.last.keys() {
-            if !next_last.contains_key(appid) && installed_now.get(appid).copied().unwrap_or(false) && !finished.contains(appid) {
+            if !next_last.contains_key(appid) && installed.contains(appid) && !finished.contains(appid) {
                 finished.push(*appid);
             }
         }
         self.seen.retain(|id, _| apps.iter().any(|a| a.appid == *id));
         self.last = next_last;
-        WatchResult { apps, finished }
+        WatchResult { apps, finished, installed }
     }
 
     /// Anything moving (poll every 2 s instead of every 30 s).

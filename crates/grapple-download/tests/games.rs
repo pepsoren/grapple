@@ -38,6 +38,8 @@ struct Web {
     hang: AtomicBool,
     /// Packs are gone.
     no_packs: AtomicBool,
+    /// Packs cannot be had just now.
+    busy: AtomicBool,
 }
 
 async fn serve(State(w): State<Arc<Web>>, UrlPath(name): UrlPath<String>, h: HeaderMap) -> Response {
@@ -49,6 +51,9 @@ async fn serve(State(w): State<Arc<Web>>, UrlPath(name): UrlPath<String>, h: Hea
     }
     if name.ends_with(".pack") && w.no_packs.load(Ordering::SeqCst) {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if name.ends_with(".pack") && w.busy.load(Ordering::SeqCst) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let path = w.dir.lock().unwrap().join(&name);
     let Ok(b) = std::fs::read(path) else { return StatusCode::NOT_FOUND.into_response() };
@@ -77,6 +82,7 @@ struct TestHost {
     notified: Mutex<Vec<String>>,
     installed: Mutex<Vec<String>>,
     changed: AtomicUsize,
+    playing: AtomicBool,
 }
 
 impl Host for TestHost {
@@ -95,6 +101,9 @@ impl Host for TestHost {
     }
     fn steam_game_running(&self) -> bool {
         false
+    }
+    fn game_running(&self, _: &str) -> bool {
+        self.playing.load(Ordering::SeqCst)
     }
     fn steam_open_url(&self, _: &str) -> Result<()> {
         Ok(())
@@ -153,12 +162,16 @@ impl World {
     }
 
     fn publish(&self, slug: &str, build: &str, seq: u64, data: &[u8]) {
+        self.publish_for(&this_system(), slug, build, seq, data);
+    }
+
+    fn publish_for(&self, system: &str, slug: &str, build: &str, seq: u64, data: &[u8]) {
         let src = self.tmp.path().join("src").join(format!("{slug}-{build}"));
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("run"), format!("#!/bin/sh\n# {build}\n")).unwrap();
         std::fs::write(src.join("data.pck"), data).unwrap();
         let out = self.tmp.path().join("out");
-        publish::cut(&Cut { game: slug, build, system: &this_system(), dir: &src, start: "run", level: 1 }, &out).unwrap();
+        publish::cut(&Cut { game: slug, build, system, dir: &src, start: "run", level: 1 }, &out).unwrap();
         let key = publish::read_key(&self.tmp.path().join("key")).unwrap();
         publish::sign(&Sign { game: slug, name: slug, build, seq, news: "", published: "2026-12-29T00:00:00Z" }, &key, &out).unwrap();
     }
@@ -543,4 +556,67 @@ async fn a_damaged_install_is_repaired_before_the_start() {
     assert_eq!(dl.before_start(ID).await, BeforeStart::Start);
     assert_eq!(std::fs::read(find(&w.dir("Ours"))).unwrap(), noise(1, MB));
     assert_eq!(dl.check_update(ID).await.unwrap(), UpdateCheck::UpToDate);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_that_is_not_for_this_system_is_no_update() {
+    let (w, dl, _) = installed_world(&noise(1, MB)).await;
+    // An update for this system fails first and leaves a row.
+    w.publish("ours", "0.1.2", 2, &noise(2, MB));
+    w.web.no_packs.store(true, Ordering::SeqCst);
+    assert_eq!(dl.before_start(ID).await, BeforeStart::Start);
+    assert_eq!(dl.check_update(ID).await.unwrap(), UpdateCheck::Failed);
+    w.publish_for("somewhere-else", "ours", "0.1.3", 3, &noise(3, MB));
+    assert_eq!(dl.check_update(ID).await.unwrap(), UpdateCheck::UpToDate);
+    assert!(waiting(&dl, ID).is_none() && !w.dir("Ours").join("staging").exists());
+    assert_eq!(dl.before_start(ID).await, BeforeStart::Start);
+    assert_eq!((w.build().as_deref(), waiting(&dl, ID)), (Some("0.1.1"), None));
+    assert_eq!(std::fs::read(w.dir("Ours").join("builds/0.1.1/data.pck")).unwrap(), noise(1, MB), "the game stays");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_build_is_not_offered_again_but_the_next_one_is() {
+    let (w, dl, _) = installed_world(&noise(1, MB)).await;
+    let mut s = dl.settings_get();
+    s.auto_update = false;
+    dl.settings_set(s).unwrap();
+    w.publish("ours", "0.1.2", 2, &noise(2, MB));
+    assert_eq!(dl.check_update(ID).await.unwrap(), UpdateCheck::Available);
+    dl.cancel(ID).await.unwrap();
+    assert_eq!(dl.before_start(ID).await, BeforeStart::Start);
+    assert!(waiting(&dl, ID).is_none());
+    w.publish("ours", "0.1.3", 3, &noise(3, MB));
+    assert_eq!(dl.before_start(ID).await, BeforeStart::Start);
+    assert!(waiting(&dl, ID).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_that_cannot_connect_waits_and_the_game_starts() {
+    let (w, _, _) = installed_world(&noise(1, MB)).await;
+    let (dl, _) = w.service(|c| c.retry_waits = vec![Duration::from_millis(300)]);
+    w.publish("ours", "0.1.2", 2, &noise(2, MB));
+    w.web.busy.store(true, Ordering::SeqCst);
+    assert_eq!(dl.before_start(ID).await, BeforeStart::Start);
+    assert_eq!(w.build().as_deref(), Some("0.1.1"));
+    assert_eq!(waiting(&dl, ID).unwrap().state, DlState::Queued);
+    w.web.busy.store(false, Ordering::SeqCst);
+    until("updated by itself", || w.build().as_deref() == Some("0.1.2")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_never_brings_a_game_back_whose_folder_is_gone() {
+    let (w, dl, host) = installed_world(&noise(1, MB)).await;
+    host.playing.store(true, Ordering::SeqCst);
+    assert_eq!(dl.uninstall(ID).await.unwrap_err().to_string(), "Close the game first");
+    assert!(w.build().is_some());
+    let mut s = dl.settings_get();
+    s.auto_update = false;
+    dl.settings_set(s).unwrap();
+    w.publish("ours", "0.1.2", 2, &noise(2, MB));
+    assert_eq!(dl.check_update(ID).await.unwrap(), UpdateCheck::Available);
+    std::fs::remove_dir_all(w.dir("Ours")).unwrap();
+    dl.resume(ID).await.unwrap();
+    until("the error", || waiting(&dl, ID).is_some_and(|i| i.error.as_deref() == Some("The game's folder is missing"))).await;
+    assert!(!w.dir("Ours").exists());
+    assert_eq!(w.sent(), 0);
 }

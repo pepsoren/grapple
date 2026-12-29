@@ -8,7 +8,11 @@
 //! * emitter: pushes `downloads-changed` through [`Host::emit`], at most every `emit_every` (4 a second);
 //! * steam: the file watcher (every 2 s while busy, else 30 s) merged with the bridge's live numbers;
 //! * updates: Epic update checks (every 6 h, and when the Downloads page opens after 10 minutes);
+//! * overlay: keeps Epic's in-game overlay current once it is installed;
 //! * games: update checks of grapple's own games (shortly after start, then every 3 h; see `service/games.rs`).
+//!
+//! Trouble that passes (no network, a lock Heroic holds) never ends a download: its row stays "queued" and is tried
+//! again after a while, longer each time (`Config::retry_waits`).
 
 use crate::engine::{self, Build, Control, EngineConfig, Job, Kind, Outcome, Phase, Progress};
 use crate::epic::{EpicClient, TokenSource};
@@ -18,11 +22,15 @@ use crate::legendary;
 use crate::queue::{AVAILABLE, QueueDb, Row};
 use crate::ratelimit::RateLimit;
 use crate::steam_bridge::{self, BridgeEvent, Call, Overview, SteamBridge};
-use crate::steam_watch::{SteamApp, SteamKind, SteamPhase, SteamWatch};
+use crate::steam_watch::{SteamApp, SteamKind, SteamPhase, SteamWatch, WatchResult};
 use crate::types::*;
 use futures_util::future::BoxFuture;
 use grapple_games::catalogue::{self, CatalogueGame};
+use grapple_core::egl;
+use grapple_core::job::{CANCEL, PAUSE};
 use grapple_games::engine::{Engine, Hosts};
+use grapple_launch::plan::Secret;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,6 +64,10 @@ pub trait Host: Send + Sync + 'static {
     fn installed(&self, _id: &str) {}
     /// A Steam game runs now (Steam must not restart).
     fn steam_game_running(&self) -> bool;
+    /// Is this game running now? Its files are left alone then: no uninstall, and no update is put in place.
+    fn game_running(&self, _id: &str) -> bool {
+        false
+    }
     /// Hand a `steam://` URL to Steam (started the way grapple-launch starts Steam).
     fn steam_open_url(&self, url: &str) -> Result<()>;
     /// `steam -shutdown`, wait for it to exit, start it hidden again. Nothing when Steam is not running.
@@ -78,6 +90,12 @@ pub struct Config {
     pub tokens: Arc<dyn TokenSource>,
     pub update_every: Duration,
     pub first_update_check: Duration,
+    /// After an update check that did not get through.
+    pub update_retry: Duration,
+    /// How long a download waits after trouble that passes: the first time, the second, ... The last one repeats.
+    pub retry_waits: Vec<Duration>,
+    /// The Epic Games Launcher's data (Windows).
+    pub egl_dir: Option<PathBuf>,
     pub steam_poll_busy: Duration,
     pub steam_poll_idle: Duration,
     pub emit_every: Duration,
@@ -108,6 +126,9 @@ impl Config {
             tokens,
             update_every: Duration::from_secs(6 * 3600),
             first_update_check: Duration::from_secs(30),
+            update_retry: Duration::from_secs(120),
+            retry_waits: [30, 120, 600, 1800].map(Duration::from_secs).to_vec(),
+            egl_dir: egl::default_dir(),
             steam_poll_busy: Duration::from_secs(2),
             steam_poll_idle: Duration::from_secs(30),
             emit_every: Duration::from_millis(250),
@@ -137,6 +158,23 @@ enum Ended {
     Cancelled,
 }
 
+/// A queued download that is tried again later.
+struct Wait {
+    /// How often it failed in a row without getting any further.
+    tries: usize,
+    until: Instant,
+    note: &'static str,
+}
+
+/// Which version of a game was offered as an update last, and the one the player cancelled: that one is not offered
+/// again by itself, a newer one is.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Offer {
+    offered: Option<String>,
+    skipped: Option<String>,
+}
+
 #[derive(Default)]
 struct Speed {
     last: Option<(u64, Instant)>,
@@ -163,14 +201,20 @@ struct Inner {
     bridge: Mutex<Option<SteamBridge>>,
     restart_pending: AtomicBool,
     playing: AtomicBool,
-    paused_steam_for_play: AtomicBool,
     paused_all: AtomicBool,
+    /// Held while Steam's downloads are switched off or on.
+    steam_switch: tokio::sync::Mutex<()>,
+    waits: Mutex<HashMap<String, Wait>>,
+    /// [`DlSnapshot::notice`]
+    notice: Mutex<Option<String>>,
     wake: Notify,
     dirty: Notify,
     steam_wake: Notify,
     plans: Mutex<HashMap<String, (Instant, Build)>>,
     /// One overlay install or update at a time.
     overlay: tokio::sync::Mutex<()>,
+    /// The overlay update that runs by itself.
+    overlay_update: Mutex<Option<Arc<Control>>>,
     last_update_check: Mutex<Option<Instant>>,
     /// Updates someone waits for (they pressed Play): first in the queue, whatever is paused or running.
     wanted: Mutex<HashSet<String>>,
@@ -203,6 +247,9 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'sta
 
 const SETTINGS_KEY: &str = "settings";
 const PAUSED_ALL_KEY: &str = "paused_all";
+/// grapple switched Steam's downloads off and still has to switch them on again. Saved, so a crash does not leave them
+/// off.
+const STEAM_OFF_KEY: &str = "steam_off";
 
 impl Downloads {
     pub fn new(cfg: Config, host: Arc<dyn Host>) -> Result<Downloads> {
@@ -239,13 +286,16 @@ impl Downloads {
                 bridge: Mutex::new(None),
                 restart_pending: AtomicBool::new(false),
                 playing: AtomicBool::new(false),
-                paused_steam_for_play: AtomicBool::new(false),
                 paused_all: AtomicBool::new(paused_all),
+                steam_switch: tokio::sync::Mutex::new(()),
+                waits: Mutex::default(),
+                notice: Mutex::default(),
                 wake: Notify::new(),
                 dirty: Notify::new(),
                 steam_wake: Notify::new(),
                 plans: Mutex::new(HashMap::new()),
                 overlay: tokio::sync::Mutex::new(()),
+                overlay_update: Mutex::default(),
                 last_update_check: Mutex::new(None),
                 wanted: Mutex::default(),
                 tick: Notify::new(),
@@ -269,18 +319,18 @@ impl Downloads {
         tokio::spawn(async move {
             tokio::time::sleep(me.inner.cfg.first_update_check).await;
             loop {
-                if let Err(e) = me.check_updates().await {
-                    tracing::info!("downloads: update check: {e}");
-                }
-                // Keep Epic's overlay current once it is installed.
-                if me.eos_overlay_installed().is_some()
-                    && let Err(e) = me.eos_overlay_install().await
-                {
-                    tracing::info!("downloads: Epic overlay update: {e}");
-                }
-                tokio::time::sleep(me.inner.cfg.update_every).await;
+                let again = match me.look_for_updates(true).await {
+                    Err(e) => {
+                        tracing::info!("downloads: update check: {e}");
+                        e.waits().is_some()
+                    }
+                    Ok(()) => false,
+                };
+                tokio::time::sleep(if again { me.inner.cfg.update_retry } else { me.inner.cfg.update_every }).await;
             }
         });
+        let me = self.clone();
+        tokio::spawn(async move { me.overlay_loop().await });
         let me = self.clone();
         tokio::spawn(async move { me.games_loop().await });
         let mut s = self.settings();
@@ -401,12 +451,17 @@ impl Downloads {
             if let Some(l) = live {
                 state = match l.progress.phase() {
                     Phase::Starting => DlState::Starting,
+                    Phase::Copying => DlState::Copying,
                     Phase::Downloading => DlState::Downloading,
                     Phase::Verifying => DlState::Verifying,
                     Phase::Installing => DlState::Installing,
                 };
                 done = l.progress.done.load(Ordering::Relaxed);
                 total = Some(l.progress.total.load(Ordering::Relaxed)).filter(|t| *t > 0).or(total);
+                if state == DlState::Copying {
+                    done = l.progress.copied.load(Ordering::Relaxed);
+                    total = Some(l.progress.to_copy.load(Ordering::Relaxed));
+                }
             }
             if r.store == DlStore::Steam
                 && let Some(app) = steam_app(&r.id).and_then(|a| steam.apps.get(&a))
@@ -427,6 +482,7 @@ impl Downloads {
             // Downloaded by grapple itself.
             let own = r.store != DlStore::Steam;
             let open = !matches!(state, DlState::Done);
+            let note = if live.is_none() && r.state == "queued" { self.note(r) } else { None };
             Some(DlItem {
                 game: r.id.clone(),
                 store: r.store,
@@ -445,6 +501,7 @@ impl Downloads {
                 can_reorder: open && (own || bridge),
                 can_cancel: open && (own || bridge) && r.state != AVAILABLE,
                 error: r.error.clone().filter(|_| state == DlState::Error),
+                note,
                 finished_at: r.finished_at.filter(|_| state == DlState::Done),
             })
         };
@@ -497,20 +554,34 @@ impl Downloads {
             done,
             paused_all: self.inner.paused_all.load(Ordering::Relaxed),
             steam_bridge: self.bridge_state(),
+            notice: self.inner.notice.lock().unwrap().clone(),
         }
+    }
+
+    /// Why a queued row is not starting, when its turn is not all it waits for.
+    fn note(&self, r: &Row) -> Option<String> {
+        if self.held(r) {
+            return Some("Close the game to update".into());
+        }
+        if self.inner.paused_all.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.inner.waits.lock().unwrap().get(&r.id).filter(|w| w.until > Instant::now()).map(|w| w.note.into())
     }
 
     /// The snapshot for the Downloads page; also starts an update check when the last one is over 10 minutes old.
     pub fn snapshot_on_demand(&self) -> DlSnapshot {
+        // Sooner while the page shows a notice: the player may just have done what it asks.
+        let after = Duration::from_secs(if self.inner.notice.lock().unwrap().is_some() { 30 } else { 600 });
         // The first check is the scheduled one (shortly after start), so opening grapple costs no Epic call.
-        let stale = self.inner.last_update_check.lock().unwrap().is_some_and(|t| t.elapsed() > Duration::from_secs(600));
+        let stale = self.inner.last_update_check.lock().unwrap().is_some_and(|t| t.elapsed() > after);
         if stale {
             let me = self.clone();
             tokio::spawn(async move {
                 if let Err(e) = me.check_updates().await {
                     tracing::info!("downloads: update check: {e}");
                 }
-                me.check_games().await;
+                me.check_games(false).await;
             });
         }
         self.snapshot()
@@ -528,7 +599,7 @@ impl Downloads {
     async fn ticker(&self) {
         let mut last_sample = Instant::now();
         let mut last_save = Instant::now();
-        let mut last_seen: Option<(u64, Phase)> = None;
+        let mut last_seen: Option<(u64, u64, Phase)> = None;
         loop {
             tokio::time::sleep(self.inner.cfg.emit_every).await;
             let running = self.inner.running.lock().unwrap().clone();
@@ -547,7 +618,7 @@ impl Downloads {
                 continue;
             }
             if let Some(r) = &running {
-                let now_seen = (r.progress.done.load(Ordering::Relaxed), r.progress.phase());
+                let now_seen = (r.progress.done.load(Ordering::Relaxed), r.progress.copied.load(Ordering::Relaxed), r.progress.phase());
                 if last_seen != Some(now_seen) {
                     self.changed();
                 }
@@ -580,9 +651,16 @@ impl Downloads {
                 && last_save.elapsed() >= Duration::from_secs(5)
             {
                 last_save = Instant::now();
-                let total = Some(r.progress.total.load(Ordering::Relaxed)).filter(|t| *t > 0);
-                let _ = self.inner.db.set_progress(&r.id, r.progress.done.load(Ordering::Relaxed), total);
+                self.save_progress(r);
             }
+        }
+    }
+
+    /// Not before the size is known: what an earlier run had is still right then.
+    fn save_progress(&self, r: &Running) {
+        let total = r.progress.total.load(Ordering::Relaxed);
+        if total > 0 {
+            let _ = self.inner.db.set_progress(&r.id, r.progress.done.load(Ordering::Relaxed), Some(total));
         }
     }
 
@@ -596,13 +674,47 @@ impl Downloads {
 
     fn next(&self) -> Option<Row> {
         let mut rows: Vec<Row> = self.inner.db.list().ok()?.into_iter().filter(|r| r.store != DlStore::Steam && r.state == "queued").collect();
+        {
+            let (waits, now) = (self.inner.waits.lock().unwrap(), Instant::now());
+            rows.retain(|r| waits.get(&r.id).is_none_or(|w| w.until <= now));
+        }
         if let Some(i) = rows.iter().position(|r| self.wanted(&r.id)) {
             return Some(rows.swap_remove(i));
         }
         if self.inner.paused_all.load(Ordering::Relaxed) {
             return None;
         }
-        rows.into_iter().find(|r| !self.playing_blocks(r.kind))
+        rows.into_iter().find(|r| !self.playing_blocks(r.kind) && !self.held(r))
+    }
+
+    /// An Epic update goes over the game's own files: not while the game runs. (An update of grapple's own games makes
+    /// a new folder.)
+    fn held(&self, r: &Row) -> bool {
+        r.store == DlStore::Epic && r.kind == DlKind::Update && self.inner.host.game_running(&r.id)
+    }
+
+    /// When the next waiting download may go on.
+    fn next_wait(&self) -> Option<Duration> {
+        let now = Instant::now();
+        self.inner.waits.lock().unwrap().values().map(|w| w.until.saturating_duration_since(now)).filter(|d| !d.is_zero()).min()
+    }
+
+    /// Trouble that passes: back in the queue, to be tried again after a while.
+    fn wait_and_retry(&self, id: &str, e: &Error, note: &'static str, further: bool) {
+        tracing::info!("downloads: {id}: {e}, trying again later");
+        {
+            let mut waits = self.inner.waits.lock().unwrap();
+            let tries = if further { 0 } else { waits.get(id).map_or(0, |w| w.tries + 1) };
+            let all = &self.inner.cfg.retry_waits;
+            let wait = all.get(tries).or(all.last()).copied().unwrap_or_default();
+            waits.insert(id.to_string(), Wait { tries, until: Instant::now() + wait, note });
+        }
+        let _ = self.inner.db.set_state(id, "queued", None);
+    }
+
+    /// Try it now: the player asked, or it is gone.
+    fn no_wait(&self, id: &str) {
+        self.inner.waits.lock().unwrap().remove(id);
     }
 
     async fn runner(&self) {
@@ -612,7 +724,7 @@ impl Downloads {
                 None => {
                     tokio::select! {
                         _ = self.inner.wake.notified() => {}
-                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        _ = tokio::time::sleep(self.next_wait().unwrap_or(Duration::MAX).min(Duration::from_secs(5))) => {}
                     }
                 }
             }
@@ -631,10 +743,32 @@ impl Downloads {
         {
             return Ok(b);
         }
-        let token = self.inner.cfg.tokens.token().await?;
-        let loc = self.inner.epic.manifest_location(&token, &meta.namespace, &meta.catalog_item_id, &meta.app_name).await?;
+        let loc = self.signed_in(|t| async move { self.inner.epic.manifest_location(&t, &meta.namespace, &meta.catalog_item_id, &meta.app_name).await }).await?;
         let bytes = self.inner.epic.manifest(&loc).await?;
         Build::new(bytes, loc.base_urls)
+    }
+
+    /// Ask Epic something with the player's sign-in. Refused: once more with a new token. Still refused: the Downloads
+    /// page says so, until Epic lets us in again.
+    async fn signed_in<T, F: Future<Output = Result<T>>>(&self, ask: impl Fn(Secret) -> F) -> Result<T> {
+        let tokens = &self.inner.cfg.tokens;
+        let answer = async {
+            match ask(tokens.token().await?).await {
+                Err(Error::SignedOut) => ask(tokens.fresh().await?).await,
+                r => r,
+            }
+        }
+        .await;
+        let notice = match &answer {
+            Ok(_) => None,
+            Err(e @ Error::SignedOut) => Some(e.short()),
+            Err(_) => return answer,
+        };
+        let old = std::mem::replace(&mut *self.inner.notice.lock().unwrap(), notice.clone());
+        if old != notice {
+            self.changed();
+        }
+        answer
     }
 
     /// The game's own folder for a row.
@@ -642,7 +776,7 @@ impl Downloads {
         match row.kind {
             DlKind::Install => Ok(fsutil::expand_home(&row.target_dir, &self.inner.cfg.home).join(legendary::folder_name(meta))),
             DlKind::Update => legendary::installed_entry(&self.inner.cfg.legendary_dir, &meta.app_name)?
-                .and_then(|e| e.get("install_path").and_then(serde_json::Value::as_str).map(PathBuf::from))
+                .and_then(|e| legendary::install_dir(&e))
                 .ok_or_else(|| Error::Invalid("not installed".into())),
         }
     }
@@ -650,11 +784,25 @@ impl Downloads {
     async fn run_epic(&self, row: &Row, app: &str, running: &Running) -> Result<Ended> {
         let meta = legendary::read_metadata(&self.inner.cfg.legendary_dir, app)?;
         let install_path = self.install_path(row, &meta)?;
-        let build = if engine::saved(&install_path).is_some() { None } else { Some(self.fetch_build(&meta).await?) };
-        let _ = self.inner.db.set_state(&row.id, "downloading", None);
         let kind = if row.kind == DlKind::Update { Kind::Update } else { Kind::Install };
         let job = Job { kind, meta, install_path, legendary_dir: self.inner.cfg.legendary_dir.clone(), register: true };
-        Ok(match engine::run(&self.engine_cfg(), &job, build, running.control.clone(), running.progress.clone()).await? {
+        let saved = engine::resumable(&job);
+        if kind == Kind::Install
+            && let Some(e) = legendary::installed_entry(&job.legendary_dir, app)?
+            && legendary::install_dir(&e).is_some_and(|d| d.is_dir())
+        {
+            // Our own entry, when the very last step was interrupted; else Heroic installed the game meanwhile.
+            let version = e.get("version").and_then(serde_json::Value::as_str);
+            if saved.as_ref().is_none_or(|(j, _)| Some(j.build_version.as_str()) != version) {
+                return Err(Error::Invalid("already installed".into()));
+            }
+        }
+        let build = if saved.is_some() { None } else { Some(self.fetch_build(&job.meta).await?) };
+        let _ = self.inner.db.set_state(&row.id, "downloading", None);
+        let mut cfg = self.engine_cfg();
+        let (host, id) = (self.inner.host.clone(), row.id.clone());
+        cfg.in_use = Some(Arc::new(move || host.game_running(&id)));
+        Ok(match engine::run(&cfg, &job, build, running.control.clone(), running.progress.clone()).await? {
             Outcome::Done { .. } => Ended::Done,
             Outcome::Paused => Ended::Paused,
             Outcome::Cancelled => Ended::Cancelled,
@@ -678,12 +826,24 @@ impl Downloads {
             (None, Some(game)) => self.run_game(&row, game, &running).await,
             (None, None) => return,
         };
+        // Stopped by the player: what failed on the way out does not matter.
+        let result = match (result, running.control.get()) {
+            (Err(_), CANCEL) => {
+                if let Err(e) = self.discard(&row).await {
+                    tracing::info!("downloads: {id}: {e}");
+                }
+                Ok(Ended::Cancelled)
+            }
+            (Err(_), PAUSE) => Ok(Ended::Paused),
+            (r, _) => r,
+        };
 
         *self.inner.running.lock().unwrap() = None;
         let done = running.progress.done.load(Ordering::Relaxed);
         let total = Some(running.progress.total.load(Ordering::Relaxed)).filter(|t| *t > 0);
         match result {
             Ok(Ended::Done) => {
+                self.no_wait(&id);
                 let _ = self.inner.db.set_progress(&id, total.unwrap_or(done), total);
                 let _ = self.inner.db.finish(&id, now());
                 self.inner.speeds.lock().unwrap().remove(&id);
@@ -697,17 +857,25 @@ impl Downloads {
                 }
             }
             Ok(Ended::Paused) => {
-                let _ = self.inner.db.set_progress(&id, done, total);
-                let to = if running.requeue.load(Ordering::Relaxed) { "queued" } else { "paused" };
+                self.save_progress(&running);
+                // Nobody paused it: the game it updates runs.
+                let to = if running.requeue.load(Ordering::Relaxed) || running.control.running() { "queued" } else { "paused" };
                 let _ = self.inner.db.set_state(&id, to, None);
             }
             Ok(Ended::Cancelled) => {
+                self.no_wait(&id);
                 let _ = self.inner.db.remove(&id);
                 self.inner.speeds.lock().unwrap().remove(&id);
             }
             Err(e) => {
-                let _ = self.inner.db.set_progress(&id, done, total);
-                self.fail(&id, &e);
+                self.save_progress(&running);
+                match e.waits() {
+                    Some(note) => self.wait_and_retry(&id, &e, note, done > row.bytes_done),
+                    None => {
+                        self.no_wait(&id);
+                        self.fail(&id, &e);
+                    }
+                }
             }
         }
         let _ = self.inner.db.prune_done(now());
@@ -718,7 +886,32 @@ impl Downloads {
         self.inner.running.lock().unwrap().clone().filter(|r| r.id == id)
     }
 
-    // ------------------------------------------------------------------------------------------------ Epic updates
+    /// Take a row that is not running out of the queue, with what it left on disk.
+    async fn drop_row(&self, r: &Row) -> Result<()> {
+        self.no_wait(&r.id);
+        // Out of the queue first, so it does not start again meanwhile.
+        self.inner.db.remove(&r.id)?;
+        self.inner.speeds.lock().unwrap().remove(&r.id);
+        let done = self.discard(r).await;
+        self.changed();
+        done
+    }
+
+    /// Throw away what a download that is not running left on disk.
+    async fn discard(&self, r: &Row) -> Result<()> {
+        if let Some(game) = self.grapple_game(&r.id) {
+            return self.discard_game(r, &game).await;
+        }
+        let ld = self.inner.cfg.legendary_dir.clone();
+        let Some(app) = epic_app(&r.id).map(str::to_string) else { return Ok(()) };
+        let Ok(path) = legendary::read_metadata(&ld, &app).and_then(|meta| self.install_path(r, &meta)) else { return Ok(()) };
+        let kind = if r.kind == DlKind::Update { Kind::Update } else { Kind::Install };
+        blocking(move || {
+            engine::discard_blocking(&path, kind, &app, &ld);
+            Ok(())
+        })
+        .await
+    }
 
     // ------------------------------------------------------------------------------------------------ Epic overlay
 
@@ -735,70 +928,137 @@ impl Downloads {
 
     /// Install Epic's overlay, or update it to Epic's current build. Returns the build installed.
     pub async fn eos_overlay_install(&self) -> Result<String> {
-        let _one = self.inner.overlay.lock().await;
-        let token = self.inner.cfg.tokens.token().await?;
-        let dir = self.eos_overlay_dir();
-        crate::eos_overlay::install(&self.engine_cfg(), &self.inner.epic, &token, &dir, &self.inner.cfg.legendary_dir).await
+        self.overlay_install(Control::new()).await
     }
 
-    /// Compare every installed Epic game's version with Epic's current build (Epic's list, or legendary's
-    /// `assets.json` when offline) and queue (auto update) or list the updates.
-    pub async fn check_updates(&self) -> Result<()> {
-        *self.inner.last_update_check.lock().unwrap() = Some(Instant::now());
-        let ld = self.inner.cfg.legendary_dir.clone();
-        let installed = blocking(move || legendary::read_installed(&ld)).await?;
-        if installed.is_empty() {
-            return Ok(());
-        }
-        let assets = match self.inner.cfg.tokens.token().await {
-            Ok(t) => match self.inner.epic.assets(&t).await {
-                Ok(a) => a,
-                Err(Error::SignedOut) => return Err(Error::SignedOut),
-                Err(_) => legendary::read_assets(&self.inner.cfg.legendary_dir),
-            },
-            Err(Error::SignedOut) => return Err(Error::SignedOut),
-            Err(_) => legendary::read_assets(&self.inner.cfg.legendary_dir),
-        };
-        let auto = self.settings().auto_update;
-        let mut pos = self.inner.db.max_position()?;
-        for (app, entry) in &installed {
-            let id = format!("epic:{app}");
-            let version = entry.get("version").and_then(serde_json::Value::as_str).unwrap_or_default();
-            let platform = entry.get("platform").and_then(serde_json::Value::as_str).unwrap_or("Windows");
-            if !platform.starts_with("Win") || entry.get("is_dlc").and_then(serde_json::Value::as_bool).unwrap_or(false) {
-                continue;
-            }
-            let Some(asset) = assets.iter().find(|a| &a.app_name == app) else { continue };
-            let existing = self.inner.db.get(&id)?;
-            if asset.build_version == version {
-                // Up to date (Heroic may have updated it): drop a stale update row.
-                if let Some(r) = existing.filter(|r| r.kind == DlKind::Update && matches!(r.state.as_str(), "queued" | AVAILABLE)) {
-                    self.inner.db.remove(&r.id)?;
+    async fn overlay_install(&self, control: Arc<Control>) -> Result<String> {
+        let _one = self.inner.overlay.lock().await;
+        let (cfg, dir) = (self.engine_cfg(), self.eos_overlay_dir());
+        let (cfg, dir, control) = (&cfg, &dir, &control);
+        self.signed_in(|t| async move { crate::eos_overlay::install(cfg, &self.inner.epic, &t, dir, &self.inner.cfg.legendary_dir, control.clone()).await }).await
+    }
+
+    /// Keep Epic's overlay current once it is installed. Like any update, it waits while the player plays or paused
+    /// everything.
+    async fn overlay_loop(&self) {
+        tokio::time::sleep(self.inner.cfg.first_update_check).await;
+        loop {
+            let again = self.eos_overlay_installed().is_some() && {
+                let control = Control::new();
+                *self.inner.overlay_update.lock().unwrap() = Some(control.clone());
+                let waits = self.inner.paused_all.load(Ordering::Relaxed) || self.playing_blocks(DlKind::Update);
+                let r = if waits { Ok(String::new()) } else { self.overlay_install(control.clone()).await };
+                *self.inner.overlay_update.lock().unwrap() = None;
+                if let Err(e) = &r {
+                    tracing::info!("downloads: Epic overlay update: {e}");
                 }
-                continue;
+                waits || !control.running() || r.is_err_and(|e| e.waits().is_some())
+            };
+            tokio::time::sleep(if again { self.inner.cfg.update_retry } else { self.inner.cfg.update_every }).await;
+        }
+    }
+
+    fn pause_overlay_update(&self) {
+        if let Some(c) = &*self.inner.overlay_update.lock().unwrap() {
+            c.pause();
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------------ Epic updates
+
+    fn offer(&self, id: &str) -> Offer {
+        self.inner.db.setting(&format!("offer.{id}")).ok().flatten().unwrap_or_default()
+    }
+
+    fn set_offer(&self, id: &str, f: impl FnOnce(&mut Offer)) -> Result<()> {
+        let old = self.offer(id);
+        let mut new = old.clone();
+        f(&mut new);
+        if new == old { Ok(()) } else { self.inner.db.set_setting(&format!("offer.{id}"), &new) }
+    }
+
+    /// The player asks for this game's update: also for one they cancelled before.
+    fn unskip(&self, id: &str) -> Result<()> {
+        self.set_offer(id, |o| o.skipped = None)
+    }
+
+    /// There is a newer version of an installed game: queue it, or list it when updating is not automatic. `scheduled`:
+    /// an update that failed is tried again.
+    fn offer_update(&self, id: &str, version: &str, target_dir: String, scheduled: bool) -> Result<()> {
+        let auto = self.settings().auto_update;
+        self.set_offer(id, |o| o.offered = Some(version.into()))?;
+        match self.inner.db.get(id)?.filter(|r| r.state != "done") {
+            Some(r) => {
+                if auto && r.kind == DlKind::Update && self.running_is(id).is_none() && (r.state == AVAILABLE || (scheduled && r.state == "error")) {
+                    self.inner.db.set_state(id, "queued", None)?;
+                }
             }
-            if existing.as_ref().is_some_and(|r| r.state != "done") {
-                continue;
-            }
-            let parent = entry.get("install_path").and_then(serde_json::Value::as_str).map(PathBuf::from).and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
-            pos += 1;
-            self.inner.db.put(&Row {
-                id,
-                store: DlStore::Epic,
+            None => self.inner.db.put(&Row {
+                id: id.into(),
+                store: if epic_app(id).is_some() { DlStore::Epic } else { DlStore::Grapple },
                 kind: DlKind::Update,
-                target_dir: tilde(&parent, &self.inner.cfg.home),
-                position: pos,
+                target_dir,
+                position: self.inner.db.max_position()? + 1,
                 state: if auto { "queued".into() } else { AVAILABLE.into() },
                 bytes_done: 0,
                 bytes_total: None,
                 added_at: now(),
                 finished_at: None,
                 error: None,
-            })?;
+            })?,
         }
         self.inner.wake.notify_one();
         self.changed();
         Ok(())
+    }
+
+    /// The game is up to date (Heroic may have updated it): its update goes away, whatever became of it.
+    async fn no_update(&self, id: &str) -> Result<()> {
+        match self.inner.db.get(id)?.filter(|r| r.kind == DlKind::Update && r.state != "done") {
+            Some(r) if self.running_is(id).is_none() => self.drop_row(&r).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// Compare every installed Epic game's version with Epic's current build, and queue (auto update) or list the
+    /// updates.
+    pub async fn check_updates(&self) -> Result<()> {
+        self.look_for_updates(false).await
+    }
+
+    async fn look_for_updates(&self, scheduled: bool) -> Result<()> {
+        *self.inner.last_update_check.lock().unwrap() = Some(Instant::now());
+        let ld = &self.inner.cfg.legendary_dir;
+        if legendary::read_installed(ld)?.is_empty() {
+            return Ok(());
+        }
+        let assets = self.signed_in(|t| async move { self.inner.epic.assets(&t).await }).await?;
+        // Read again: an update may have finished meanwhile.
+        let installed = legendary::read_installed(ld)?;
+        for (app, entry) in &installed {
+            let id = format!("epic:{app}");
+            let text = |k: &str| entry.get(k).and_then(serde_json::Value::as_str);
+            if !text("platform").unwrap_or("Windows").starts_with("Win") || entry.get("is_dlc").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                continue;
+            }
+            let Some(asset) = assets.iter().find(|a| &a.app_name == app) else { continue };
+            if asset.build_version == text("version").unwrap_or_default() {
+                self.no_update(&id).await?;
+                continue;
+            }
+            // Folder deleted by hand, or its drive is not plugged in: there is nothing to update.
+            let Some(dir) = entry.as_object().and_then(legendary::install_dir).filter(|d| d.is_dir()) else { continue };
+            if self.offer(&id).skipped.as_ref() == Some(&asset.build_version) {
+                continue;
+            }
+            self.offer_update(&id, &asset.build_version, tilde(dir.parent().unwrap_or(&dir), &self.inner.cfg.home), scheduled)?;
+        }
+        Ok(())
+    }
+
+    /// A game only the Epic Games Launcher installed.
+    fn epic_launchers(&self, app: &str) -> Result<bool> {
+        Ok(legendary::installed_entry(&self.inner.cfg.legendary_dir, app)?.is_none() && self.inner.cfg.egl_dir.as_deref().is_some_and(|d| egl::find(d, app).is_some()))
     }
 
     /// "Check for update" on one installed game. Epic: asks Epic now (an update found is queued when updating
@@ -807,10 +1067,15 @@ impl Downloads {
         if steam_app(id).is_some() {
             self.inner.steam_wake.notify_one();
             tokio::time::sleep(Duration::from_millis(1500)).await;
-        } else if epic_app(id).is_some() {
+        } else if let Some(app) = epic_app(id) {
+            if self.epic_launchers(app)? {
+                return Ok(UpdateCheck::EpicLauncher);
+            }
+            self.unskip(id)?;
             self.check_updates().await?;
         } else if let Some(game) = self.grapple_game(id) {
-            self.check_game(&game).await?;
+            self.unskip(id)?;
+            self.check_game(&game, false).await?;
         } else {
             return Err(Error::Invalid("not a game grapple can update".into()));
         }
@@ -820,6 +1085,8 @@ impl Downloads {
                 "done" => UpdateCheck::UpToDate,
                 AVAILABLE => UpdateCheck::Available,
                 "queued" => UpdateCheck::Queued,
+                "paused" => UpdateCheck::Paused,
+                "error" => UpdateCheck::Failed,
                 _ => UpdateCheck::Downloading,
             },
         })
@@ -839,7 +1106,9 @@ impl Downloads {
             })
             .await;
             let Ok((res, busy)) = res else { break };
-            self.apply_steam(res.apps, &res.finished);
+            self.apply_steam(res);
+            // One that did not get through the last time.
+            let _ = self.steam_downloads(None, false).await;
             let wait = if busy || self.bridge().is_some_and(|b| b.items().iter().any(|i| !i.completed)) {
                 self.inner.cfg.steam_poll_busy
             } else {
@@ -853,7 +1122,7 @@ impl Downloads {
     }
 
     /// Merge the watcher's view with the bridge's live numbers, then mirror it into the queue.
-    fn apply_steam(&self, mut apps: Vec<SteamApp>, finished: &[u32]) {
+    fn apply_steam(&self, WatchResult { mut apps, finished, installed }: WatchResult) {
         let bridge = self.bridge();
         let overview = self.inner.steam.lock().unwrap().overview.clone();
         if let Some(b) = &bridge {
@@ -944,7 +1213,7 @@ impl Downloads {
             if apps.iter().any(|a| a.appid == appid) {
                 continue;
             }
-            if finished.contains(&appid) || r.state == "downloading" {
+            if finished.contains(&appid) || (r.state == "downloading" && installed.contains(&appid)) {
                 let _ = db.finish(&r.id, t);
                 games_changed = true;
                 if r.kind == DlKind::Install && self.settings().notify_ready
@@ -952,7 +1221,7 @@ impl Downloads {
                         self.inner.host.notify_ready(&g.name);
                     }
             } else if !(r.state == "queued" && r.added_at > t - 600) {
-                // Gone from Steam's list (cancelled there, or a request Steam never took).
+                // Gone from Steam's list (cancelled there, its drive unplugged, or a request Steam never took).
                 let _ = db.remove(&r.id);
             }
         }
@@ -975,11 +1244,11 @@ impl Downloads {
             while let Some(ev) = rx.recv().await {
                 match ev {
                     BridgeEvent::Overview(o) => me.inner.steam.lock().unwrap().overview = Some(o),
-                    BridgeEvent::Connected
-                        // Steam was paused for a game while the bridge was away: keep that promise.
-                        if me.inner.playing.load(Ordering::Relaxed) && me.settings().pause_while_playing => {
-                            me.pause_steam_for_play().await;
-                        }
+                    // What was asked for while the bridge was away, or before a crash. Steam may have started anew and
+                    // forgotten it, so say it again.
+                    BridgeEvent::Connected if me.steam_wanted_off() || me.steam_is_off() => {
+                        let _ = me.steam_downloads(None, true).await;
+                    }
                     _ => {}
                 }
                 me.inner.steam_wake.notify_one();
@@ -993,10 +1262,32 @@ impl Downloads {
         b.call(c).await.map(|_| ())
     }
 
-    async fn pause_steam_for_play(&self) {
-        if self.steam_call(Call::EnableAllDownloads(false)).await.is_ok() {
-            self.inner.paused_steam_for_play.store(true, Ordering::Relaxed);
+    /// Steam downloads nothing after "Pause all" and while the player plays.
+    fn steam_wanted_off(&self) -> bool {
+        self.inner.paused_all.load(Ordering::Relaxed) || (self.inner.playing.load(Ordering::Relaxed) && self.settings().pause_while_playing)
+    }
+
+    fn steam_is_off(&self) -> bool {
+        self.inner.db.setting(STEAM_OFF_KEY).ok().flatten().unwrap_or(false)
+    }
+
+    /// Switch Steam's downloads off or on (`None`: as it should be now). Nothing when that is how grapple left them,
+    /// unless `again`. Without the bridge nothing can be done: they are switched when it is back.
+    async fn steam_downloads(&self, off: Option<bool>, again: bool) -> Result<()> {
+        let _one = self.inner.steam_switch.lock().await;
+        let off = off.unwrap_or_else(|| self.steam_wanted_off());
+        if self.bridge().is_none() || (off == self.steam_is_off() && !again) {
+            return Ok(());
         }
+        // Remembered from before they go off until after they are on again.
+        if off {
+            self.inner.db.set_setting(STEAM_OFF_KEY, &true)?;
+        }
+        self.steam_call(Call::EnableAllDownloads(!off)).await?;
+        if !off {
+            self.inner.db.set_setting(STEAM_OFF_KEY, &false)?;
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------------------------------------------ commands
@@ -1013,6 +1304,7 @@ impl Downloads {
             Some(r) => r.control.pause(),
             None => {
                 let r = self.row(id)?;
+                self.no_wait(id);
                 if r.state == "queued" {
                     self.inner.db.set_state(id, "paused", None)?;
                 }
@@ -1027,6 +1319,7 @@ impl Downloads {
             return self.steam_call(Call::ResumeAppUpdate(appid)).await;
         }
         let r = self.row(id)?;
+        self.no_wait(id);
         if matches!(r.state.as_str(), "paused" | "error" | AVAILABLE) {
             self.inner.db.set_state(id, "queued", None)?;
         }
@@ -1047,27 +1340,17 @@ impl Downloads {
             self.changed();
             return Ok(());
         }
-        if let Some(r) = self.running_is(id) {
-            r.control.cancel();
-            return Ok(());
-        }
         let r = self.row(id)?;
-        if let Some(game) = self.grapple_game(id) {
-            self.discard_game(&r, &game).await?;
-        } else if let Some(app) = epic_app(id)
-            && let Ok(meta) = legendary::read_metadata(&self.inner.cfg.legendary_dir, app)
-            && let Ok(path) = self.install_path(&r, &meta)
-        {
-            let kind = if r.kind == DlKind::Update { Kind::Update } else { Kind::Install };
-            blocking(move || {
-                engine::discard_blocking(&path, kind);
-                Ok(())
-            })
-            .await?;
+        if r.kind == DlKind::Update {
+            self.set_offer(id, |o| o.skipped = o.offered.clone())?;
         }
-        self.inner.db.remove(id)?;
-        self.changed();
-        Ok(())
+        match self.running_is(id) {
+            Some(running) => {
+                running.control.cancel();
+                Ok(())
+            }
+            None => self.drop_row(&r).await,
+        }
     }
 
     /// Move to the top and start it (the download grapple runs makes room and stays queued).
@@ -1080,12 +1363,14 @@ impl Downloads {
             return self.steam_call(Call::SetQueueIndex(appid, 0)).await;
         }
         let r = self.row(id)?;
+        self.no_wait(id);
         self.inner.db.set_position(id, self.inner.db.min_position()? - 1)?;
         if matches!(r.state.as_str(), "paused" | "error" | AVAILABLE | "queued") {
             self.inner.db.set_state(id, "queued", None)?;
         }
         if self.inner.paused_all.swap(false, Ordering::Relaxed) {
             self.inner.db.set_setting(PAUSED_ALL_KEY, &false)?;
+            let _ = self.steam_downloads(None, false).await;
         }
         self.make_room_for(id);
         self.inner.wake.notify_one();
@@ -1128,16 +1413,16 @@ impl Downloads {
             if let Some(r) = r {
                 r.control.pause();
             }
+            self.pause_overlay_update();
         } else {
+            self.inner.waits.lock().unwrap().clear();
             for r in self.inner.db.list()? {
                 if r.store != DlStore::Steam && r.state == "paused" {
                     self.inner.db.set_state(&r.id, "queued", None)?;
                 }
             }
         }
-        if self.bridge().is_some() {
-            let _ = self.steam_call(Call::EnableAllDownloads(!paused)).await;
-        }
+        let _ = self.steam_downloads(None, true).await;
         self.inner.wake.notify_one();
         self.changed();
         Ok(())
@@ -1148,10 +1433,17 @@ impl Downloads {
             self.steam_call(Call::QueueAppUpdate(appid)).await?;
             return self.steam_call(Call::SetQueueIndex(appid, 0)).await;
         }
+        self.unskip(id)?;
         if let Some(game) = self.grapple_game(id) {
-            self.check_game(&game).await?;
-        } else if self.inner.db.get(id)?.is_none() {
-            let _ = self.check_updates().await;
+            self.check_game(&game, false).await?;
+        } else if self.inner.db.get(id)?.is_none_or(|r| r.state == "done") {
+            if self.epic_launchers(epic_app(id).unwrap_or_default())? {
+                return Err(Error::Invalid("The Epic Games Launcher updates this game".into()));
+            }
+            self.check_updates().await?;
+        }
+        if self.inner.db.get(id)?.is_none_or(|r| r.state == "done") {
+            return Err(Error::Invalid("It is up to date".into()));
         }
         self.start_now(id).await
     }
@@ -1159,24 +1451,20 @@ impl Downloads {
     /// Games started or stopped (the app calls this on every launch event).
     pub async fn set_playing(&self, playing: bool, steam_game: bool) {
         let was = self.inner.playing.swap(playing, Ordering::Relaxed);
-        let s = self.settings();
-        if playing && !was && s.pause_while_playing {
+        if playing {
             let r = self.inner.running.lock().unwrap().clone().filter(|r| !self.wanted(&r.id));
-            if let Some(r) = r {
+            if let Some(r) = r
+                && let Ok(Some(row)) = self.inner.db.get(&r.id)
+                && ((!was && self.playing_blocks(row.kind)) || self.held(&row))
+            {
                 r.requeue.store(true, Ordering::Relaxed);
                 r.control.pause();
             }
-            self.pause_steam_for_play().await;
-        } else if playing && !was && s.update_only_when_idle {
-            let r = self.inner.running.lock().unwrap().clone().filter(|r| !self.wanted(&r.id));
-            if let Some(r) = r.filter(|r| self.inner.db.get(&r.id).ok().flatten().is_some_and(|x| x.kind == DlKind::Update)) {
-                r.requeue.store(true, Ordering::Relaxed);
-                r.control.pause();
+            if self.playing_blocks(DlKind::Update) {
+                self.pause_overlay_update();
             }
         }
-        if !playing && was && self.inner.paused_steam_for_play.swap(false, Ordering::Relaxed) && !self.inner.paused_all.load(Ordering::Relaxed) {
-            let _ = self.steam_call(Call::EnableAllDownloads(true)).await;
-        }
+        let _ = self.steam_downloads(None, false).await;
         if !steam_game && self.inner.restart_pending.swap(false, Ordering::Relaxed) {
             let fut = self.inner.host.restart_steam();
             tokio::spawn(async move {
@@ -1271,13 +1559,12 @@ impl Downloads {
         let app = epic_app(id).ok_or_else(|| Error::Invalid("not a game grapple can install".into()))?;
         let meta = legendary::read_metadata(&self.inner.cfg.legendary_dir, app)?;
         let b = self.fetch_build(&meta).await?;
-        let size: u64 = b.manifest.chunks.iter().map(|c| c.download_size()).sum();
         let need = b.manifest.install_size();
         self.inner.plans.lock().unwrap().insert(app.to_string(), (Instant::now(), b));
         let default = self.epic_default_dir();
         let targets = self.epic_dirs().iter().map(|d| self.target(d, Some(need), *d == default)).collect();
         let protons = if cfg!(target_os = "linux") { Some(self.inner.host.protons()) } else { None };
-        Ok(InstallPlan { game: id.into(), store: DlStore::Epic, size_bytes: Some(size), targets, protons })
+        Ok(InstallPlan { game: id.into(), store: DlStore::Epic, size_bytes: Some(need), targets, protons })
     }
 
     /// Queue an install into `target_dir` (a path from the plan; `~/…` allowed).
@@ -1291,6 +1578,7 @@ impl Downloads {
         {
             return Err(Error::Invalid("already in the queue".into()));
         }
+        self.no_wait(id);
         let t = now();
         let mut row = Row {
             id: id.into(),
@@ -1328,23 +1616,44 @@ impl Downloads {
             return Ok(());
         }
         let app = epic_app(id).ok_or_else(|| Error::Invalid("not a game grapple can install".into()))?;
-        let meta = legendary::read_metadata(&self.inner.cfg.legendary_dir, app)?;
-        if legendary::installed_entry(&self.inner.cfg.legendary_dir, app)?.is_some() {
+        legendary::read_metadata(&self.inner.cfg.legendary_dir, app)?;
+        // Its folder deleted by hand: it can be installed again.
+        if legendary::installed_entry(&self.inner.cfg.legendary_dir, app)?.is_some_and(|e| legendary::install_dir(&e).is_none_or(|d| d.exists())) {
             return Err(Error::Invalid("already installed".into()));
         }
         if let Some(b) = self.inner.plans.lock().unwrap().get(app) {
             row.bytes_total = Some(b.1.manifest.chunks.iter().map(|c| c.download_size()).sum());
         }
-        let _ = meta;
         self.inner.db.put(&row)?;
         self.inner.wake.notify_one();
         self.changed();
         Ok(())
     }
 
+    /// Folders that must stay when the Epic game `app` goes: those of every other game, the folders games are installed
+    /// into, Steam's, and the home folder.
+    fn other_folders(&self, app: &str) -> Result<Vec<PathBuf>> {
+        let mut out: Vec<PathBuf> = legendary::install_dirs(&self.inner.cfg.legendary_dir)?.into_iter().filter(|(a, _)| a != app).map(|x| x.1).collect();
+        if let Some(d) = &self.inner.cfg.egl_dir {
+            let (games, readable) = egl::read(d);
+            if !readable {
+                return Err(Error::Invalid("Can't read the Epic Games Launcher's games, try again".into()));
+            }
+            out.extend(games.into_iter().filter(|g| g.app_name != app).map(|g| g.install_location));
+        }
+        out.extend(self.game_folders());
+        out.extend(self.steam_libraries());
+        out.extend(self.inner.cfg.steam_root.clone());
+        out.extend([self.epic_default_dir(), self.inner.cfg.home.clone()]);
+        Ok(out)
+    }
+
     /// Epic: delete the game's folder and its `installed.json` entry (the UI asks first). Steam: Steam's own
     /// uninstall (no prompt with the bridge).
     pub async fn uninstall(&self, id: &str) -> Result<()> {
+        if steam_app(id).is_none() && self.inner.host.game_running(id) {
+            return Err(Error::Invalid("Close the game first".into()));
+        }
         if let Some(appid) = steam_app(id) {
             if self.bridge().is_some() {
                 return self.steam_call(Call::OpenUninstallWizard(appid)).await;
@@ -1359,14 +1668,21 @@ impl Downloads {
             return Err(Error::Invalid("it is downloading".into()));
         }
         let ld = self.inner.cfg.legendary_dir.clone();
+        if self.epic_launchers(&app)? {
+            return Err(Error::Invalid("Uninstall it in the Epic Games Launcher".into()));
+        }
         let entry = legendary::installed_entry(&ld, &app)?.ok_or_else(|| Error::Invalid("not installed".into()))?;
-        let path = entry.get("install_path").and_then(serde_json::Value::as_str).map(PathBuf::from).ok_or_else(|| Error::Invalid("no install folder".into()))?;
+        let path = legendary::install_dir(&entry).ok_or_else(|| Error::Invalid("no install folder".into()))?;
         let home = self.inner.cfg.home.clone();
-        let protected: Vec<PathBuf> = self.epic_dirs().into_iter().chain(self.steam_libraries()).chain([home.clone()]).collect();
+        let others = self.other_folders(&app)?;
         blocking(move || {
             if path.exists() {
-                if !fsutil::deletable_game_dir(&path, &home) || protected.iter().any(|p| p == &path) {
+                if !fsutil::deletable_game_dir(&path, &home) {
                     return Err(Error::Invalid(format!("will not delete {}", path.display())));
+                }
+                let here = engine::real(&path);
+                if others.iter().any(|o| engine::real(o).starts_with(&here)) {
+                    return Err(Error::Invalid("Other games are in this folder".into()));
                 }
                 std::fs::remove_dir_all(&path).map_err(|e| Error::file(&path, e))?;
             }
@@ -1405,6 +1721,11 @@ impl Downloads {
         s.steam_default_dir = s.steam_default_dir.filter(|d| !d.trim().is_empty());
         self.inner.db.set_setting(SETTINGS_KEY, &s)?;
         self.inner.limit.set_rate(s.speed_limit_bytes);
+        if s.auto_update && !cur.auto_update {
+            for r in self.inner.db.list()?.iter().filter(|r| r.store != DlStore::Steam && r.state == AVAILABLE) {
+                self.inner.db.set_state(&r.id, "queued", None)?;
+            }
+        }
         *self.inner.settings.write().unwrap() = s;
         self.inner.wake.notify_one();
         self.changed();
@@ -1415,6 +1736,10 @@ impl Downloads {
     /// game that runs), and start or stop the bridge.
     pub async fn steam_bridge_set(&self, on: bool) -> Result<DlSettings> {
         let root = self.inner.cfg.steam_root.clone().ok_or_else(|| Error::Invalid("Steam is not installed".into()))?;
+        // Without the bridge grapple could not switch them on again.
+        if !on && self.steam_is_off() {
+            let _ = self.steam_downloads(Some(false), false).await;
+        }
         let file = root.join(steam_bridge::ENABLE_FILE);
         let had = file.exists();
         blocking(move || {

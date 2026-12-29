@@ -2,6 +2,8 @@
 //! real login file: the token is a fixture in a temp `user.json` that never expires.
 #![allow(dead_code)]
 
+pub mod steam;
+
 use axum::Router;
 use axum::extract::{Path as AxPath, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -32,6 +34,8 @@ pub struct EpicState {
     pub service_auth: Vec<String>,
     pub signed: bool,
     pub with_query: bool,
+    /// Answers 503 to everything.
+    pub down: bool,
 }
 
 pub type Shared = Arc<Mutex<EpicState>>;
@@ -48,6 +52,7 @@ impl FakeEpic {
             .route("/launcher/api/public/assets/Windows", get(assets))
             .route("/launcher/api/public/assets/v2/platform/Windows/namespace/{ns}/catalogItem/{cat}/app/{app}/label/Live", get(location))
             .route("/c/{n}/Builds/{app}/{*rest}", get(cdn))
+            .layer(axum::middleware::from_fn_with_state(state.clone(), up))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -63,9 +68,18 @@ impl FakeEpic {
         self.state.lock().unwrap().games.insert(app.into(), ("ns1".into(), "cat1".into(), Arc::new(built)));
     }
 
+    pub fn down(&self, down: bool) {
+        self.state.lock().unwrap().down = down;
+    }
+
     pub fn requests(&self) -> Vec<(u8, String)> {
         self.state.lock().unwrap().chunk_requests.clone()
     }
+}
+
+async fn up(State(st): State<Shared>, r: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let down = st.lock().unwrap().down;
+    if down { StatusCode::SERVICE_UNAVAILABLE.into_response() } else { next.run(r).await }
 }
 
 fn authed(h: &HeaderMap, st: &Shared) -> bool {
@@ -97,8 +111,8 @@ async fn location(State(st): State<Shared>, h: HeaderMap, AxPath((_ns, _cat, app
     let q = if s.with_query { json!([{"name": "f_token", "value": "abc"}]) } else { json!([]) };
     json!({"elements": [{"appName": app, "labelName": "Live", "buildVersion": b.manifest.meta.build_version, "hash": hex(&sha1(&b.manifest_bytes)), "useSignedUrl": s.signed,
         "manifests": [
-            {"uri": format!("http://{host}/c/1/Builds/{app}/default/{}.manifest", b.manifest.meta.build_version), "queryParams": q},
-            {"uri": format!("http://{host}/c/2/Builds/{app}/default/{}.manifest", b.manifest.meta.build_version), "queryParams": []}
+            {"uri": format!("http://{host}/c/1/Builds/{app}/default/x.manifest"), "queryParams": q},
+            {"uri": format!("http://{host}/c/2/Builds/{app}/default/x.manifest"), "queryParams": []}
         ]}]})
     .to_string()
     .into_response()

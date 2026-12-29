@@ -15,6 +15,12 @@ pub enum Error {
     /// The network failed or a server answered with an error.
     #[error("network: {0}")]
     Network(String),
+    /// The server answered, and does not have (or will not give) what grapple asked for.
+    #[error("server: {0}")]
+    Gone(String),
+    /// Heroic holds the login file or the list of installed games.
+    #[error("Heroic is busy, try again")]
+    Busy,
     #[error("Not enough space on {0}")]
     NoSpace(String),
     /// A file still had the wrong hash after its chunks were downloaded again.
@@ -42,11 +48,28 @@ impl Error {
         Error::File { path: path.into(), source }
     }
 
+    /// An answer that is not a success: trouble that passes, or a plain no.
+    pub fn status(what: &str, s: reqwest::StatusCode) -> Error {
+        use reqwest::StatusCode as S;
+        let text = format!("{what}: {s}");
+        if s.is_client_error() && !matches!(s, S::REQUEST_TIMEOUT | S::TOO_MANY_REQUESTS) { Error::Gone(text) } else { Error::Network(text) }
+    }
+
+    /// Trouble that passes by itself: the download waits and is tried again. The words are for its row.
+    pub fn waits(&self) -> Option<&'static str> {
+        match self {
+            Error::Network(_) => Some("Can't connect, trying again soon"),
+            Error::Busy => Some("Heroic is busy, trying again soon"),
+            _ => None,
+        }
+    }
+
     /// The text shown on a download item.
     pub fn short(&self) -> String {
         match self {
             Error::NoSpace(_) => "Not enough space".into(),
             Error::Network(_) => "Can't reach the download server, try again".into(),
+            Error::Gone(_) => "The download isn't there, try again later".into(),
             Error::Format(_) => "Download damaged, try again".into(),
             Error::File { source, .. } | Error::Io(source) if source.kind() == std::io::ErrorKind::StorageFull => "Not enough space".into(),
             Error::File { .. } | Error::Io(_) => "Can't write the game's files".into(),
@@ -63,6 +86,8 @@ impl From<grapple_launch::LaunchError> for Error {
         match e {
             L::EpicSignedOut(_) => Error::SignedOut,
             L::Network(m) | L::EpicProtocol(m) => Error::Network(m),
+            // Only its locks (the login file, the list of installed games) get here.
+            L::Timeout(_) => Error::Busy,
             other => Error::Invalid(other.to_string()),
         }
     }
@@ -75,6 +100,7 @@ impl From<grapple_games::Error> for Error {
             G::NoSpace(d) => Error::NoSpace(d),
             G::File { path, source } => Error::File { path, source },
             G::Network(m) => Error::Network(m),
+            G::Gone(m) => Error::Gone(m),
             G::Damaged => Error::Damaged,
             other => {
                 tracing::info!("downloads: {other}");

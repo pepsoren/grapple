@@ -144,7 +144,7 @@ impl Engine {
     async fn get_small(&self, u: Url, max: usize) -> Result<Vec<u8>> {
         let mut res = self.http.get(u).send().await?;
         if res.status() != StatusCode::OK {
-            return Err(Error::Network(format!("the server answered {}", res.status())));
+            return Err(Error::status(res.status()));
         }
         let mut out = Vec::new();
         while let Some(b) = res.chunk().await? {
@@ -294,7 +294,7 @@ impl Engine {
         };
         let starts = res.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.starts_with(&format!("bytes {from}-")));
         if res.status() != StatusCode::PARTIAL_CONTENT || !starts {
-            return Err(Error::Network(format!("the server answered {} to a range", res.status())));
+            return Err(Error::status(res.status()));
         }
         let mut buf: Vec<u8> = Vec::new();
         while *next < group.len() {

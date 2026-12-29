@@ -17,28 +17,36 @@ pub const LAUNCHER_BASE: &str = "https://launcher-public-service-prod06.ol.epicg
 /// Where an Epic access token comes from. The app implements it with `EpicAuth::session()`.
 pub trait TokenSource: Send + Sync {
     fn token(&self) -> BoxFuture<'_, Result<Secret>>;
+    /// A new token, after Epic refused the one [`TokenSource::token`] gave.
+    fn fresh(&self) -> BoxFuture<'_, Result<Secret>>;
 }
 
 impl TokenSource for grapple_launch::epic_auth::EpicAuth {
     fn token(&self) -> BoxFuture<'_, Result<Secret>> {
         Box::pin(async move { Ok(self.session().await?.1) })
     }
+    fn fresh(&self) -> BoxFuture<'_, Result<Secret>> {
+        Box::pin(async move {
+            self.ensure_session(true).await?;
+            Ok(self.session().await?.1)
+        })
+    }
 }
 
-/// One owned game's current build (`/assets/Windows?label=Live`, or legendary's `assets.json`).
+/// One owned game's current build (`/assets/Windows?label=Live`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Asset {
-    #[serde(rename = "appName", alias = "app_name")]
+    #[serde(rename = "appName")]
     pub app_name: String,
-    #[serde(rename = "labelName", alias = "label_name", default)]
+    #[serde(rename = "labelName", default)]
     pub label_name: String,
-    #[serde(rename = "buildVersion", alias = "build_version")]
+    #[serde(rename = "buildVersion")]
     pub build_version: String,
-    #[serde(rename = "catalogItemId", alias = "catalog_item_id", default)]
+    #[serde(rename = "catalogItemId", default)]
     pub catalog_item_id: String,
     #[serde(default)]
     pub namespace: String,
-    #[serde(rename = "assetId", alias = "asset_id", default)]
+    #[serde(rename = "assetId", default)]
     pub asset_id: String,
 }
 
@@ -83,7 +91,7 @@ impl EpicClient {
             return Err(Error::SignedOut);
         }
         if !status.is_success() {
-            return Err(Error::Network(format!("Epic answered {status}")));
+            return Err(Error::status("Epic answered", status));
         }
         Ok(())
     }
@@ -117,7 +125,7 @@ impl EpicClient {
 
     /// The manifest from the first URL that answers with the right bytes (SHA-1 = the location's hash).
     pub async fn manifest(&self, loc: &ManifestLocation) -> Result<Vec<u8>> {
-        let mut last = Error::Network("no manifest URL".into());
+        let mut last = Error::Gone("no manifest URL".into());
         for url in &loc.manifest_urls {
             match self.http.get(url).timeout(Duration::from_secs(60)).send().await {
                 Ok(r) if r.status().is_success() => match r.bytes().await {
@@ -125,7 +133,7 @@ impl EpicClient {
                     Ok(_) => last = Error::Format("manifest hash does not match".into()),
                     Err(e) => last = e.into(),
                 },
-                Ok(r) => last = Error::Network(format!("manifest: {}", r.status())),
+                Ok(r) => last = Error::status("manifest", r.status()),
                 Err(e) => last = e.into(),
             }
         }
@@ -135,7 +143,7 @@ impl EpicClient {
 
 /// `{"elements":[{"buildVersion","hash","useSignedUrl","manifests":[{"uri","queryParams":[{"name","value"}]}]}]}`
 pub fn parse_location(body: &serde_json::Value) -> Result<ManifestLocation> {
-    let el = body.pointer("/elements/0").ok_or_else(|| Error::Network("Epic did not say where the game's files are".into()))?;
+    let el = body.pointer("/elements/0").ok_or_else(|| Error::Gone("Epic did not say where the game's files are".into()))?;
     if el.get("useSignedUrl").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         return Err(Error::SignedUrl);
     }
@@ -162,7 +170,7 @@ pub fn parse_location(body: &serde_json::Value) -> Result<ManifestLocation> {
         }
     }
     if manifest_urls.is_empty() {
-        return Err(Error::Network("Epic gave no manifest URL".into()));
+        return Err(Error::Gone("Epic gave no manifest URL".into()));
     }
     Ok(ManifestLocation { build_version: text("buildVersion"), hash: text("hash"), manifest_urls, base_urls })
 }

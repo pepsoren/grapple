@@ -82,6 +82,17 @@ pub fn installed_entry(legendary_dir: &Path, app_name: &str) -> Result<Option<Ma
     Ok(read_installed(legendary_dir)?.get(app_name).and_then(Value::as_object).cloned())
 }
 
+/// Where an `installed.json` entry says its game is.
+pub fn install_dir(entry: &Map<String, Value>) -> Option<PathBuf> {
+    entry.get("install_path").and_then(Value::as_str).filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+/// Every installed game's folder (app name, folder). Without add-ons: those are in their game's folder.
+pub fn install_dirs(legendary_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let addon = |e: &Map<String, Value>| e.get("is_dlc").and_then(Value::as_bool).unwrap_or(false);
+    Ok(read_installed(legendary_dir)?.into_iter().filter_map(|(app, e)| Some((app, install_dir(e.as_object().filter(|e| !addon(e))?)?))).collect())
+}
+
 /// The fields grapple sets for an installed build. On an update they overwrite these keys of the existing entry;
 /// every other key stays.
 pub fn entry_fields(m: &Manifest, meta: &EpicMeta, install_path: &Path, base_urls: &[String]) -> Map<String, Value> {
@@ -168,11 +179,13 @@ pub fn remove_installed(legendary_dir: &Path, app_name: &str) -> Result<Option<V
     Ok(old)
 }
 
+/// legendary's name for a build's manifest. Like legendary, it leaves out what Windows does not allow in a file name.
 pub fn manifest_path(legendary_dir: &Path, app_name: &str, build_version: &str) -> Result<PathBuf> {
-    if !valid_app_name(app_name) || build_version.is_empty() || build_version.contains(['/', '\\', '\0']) || build_version.contains("..") {
-        return Err(Error::Invalid("bad build name".into()));
+    if !valid_app_name(app_name) {
+        return Err(Error::Invalid("bad game name".into()));
     }
-    Ok(legendary_dir.join("manifests").join(format!("{app_name}_{PLATFORM}_{build_version}.manifest")))
+    let version: String = build_version.chars().filter(|c| !r#"<>:"/\|?*"#.contains(*c) && !c.is_control()).collect();
+    Ok(legendary_dir.join("manifests").join(format!("{app_name}_{PLATFORM}_{version}.manifest")))
 }
 
 pub fn write_manifest_file(legendary_dir: &Path, app_name: &str, build_version: &str, bytes: &[u8]) -> Result<PathBuf> {
@@ -189,12 +202,6 @@ pub fn heroic_default_install_path(heroic_dir: &Path) -> Option<PathBuf> {
     let p = v.pointer("/defaultSettings/defaultInstallPath")?.as_str()?.trim();
     let p = p.trim_matches('\'');
     (!p.is_empty()).then(|| PathBuf::from(p))
-}
-
-/// legendary's `assets.json`: every owned game's build, for update checks while offline.
-pub fn read_assets(legendary_dir: &Path) -> Vec<crate::epic::Asset> {
-    let Ok(Some(v)) = read_json(&legendary_dir.join("assets.json")) else { return Vec::new() };
-    v.get(PLATFORM).and_then(|w| serde_json::from_value(w.clone()).ok()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -216,7 +223,9 @@ mod tests {
     fn manifest_names() {
         let p = manifest_path(Path::new("/l"), "Sugar", "++Prime+Update60-CL-529371").unwrap();
         assert_eq!(p, Path::new("/l/manifests/Sugar_Windows_++Prime+Update60-CL-529371.manifest"));
-        assert!(manifest_path(Path::new("/l"), "Sugar", "../x").is_err());
+        // Never a folder of its own, never out of the folder, and no `:` (a hidden stream on Windows).
+        let p = manifest_path(Path::new("/l"), "Sugar", "../rel/1.2: \"beta\"\\x").unwrap();
+        assert_eq!(p, Path::new("/l/manifests/Sugar_Windows_..rel1.2 betax.manifest"));
         assert!(manifest_path(Path::new("/l"), "a/b", "1").is_err());
     }
 }

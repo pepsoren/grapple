@@ -77,8 +77,8 @@ plain legendary uses `~/.config/legendary`; on Windows `%USERPROFILE%\.config\le
 
 - Owned games + current builds: `GET https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/public/assets/Windows?label=Live`
   → `[{"appName","labelName","buildVersion","catalogItemId","namespace","assetId"}]`. Use it for update checks
-  (every 6 h and on demand); compare `buildVersion` with `installed.json` `version`. Fall back to `assets.json`
-  when offline.
+  (every 6 h and on demand); compare `buildVersion` with `installed.json` `version`. When Epic can't be reached
+  the check is made again within minutes; never compare with `assets.json`, it can be months old.
 - Manifest location: `GET https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/public/assets/v2/platform/Windows/namespace/{namespace}/catalogItem/{catalogItemId}/app/{appName}/label/Live`
   → `{"elements":[{"appName","labelName","buildVersion","hash":"<sha1 hex of the manifest file>","useSignedUrl":bool,"manifests":[{"uri":"https://…/<file>.manifest","queryParams":[{"name","value"}]}]}]}`.
   - Manifest URL = `uri` + (`?` + `name=value&…` when `queryParams` is non-empty).
